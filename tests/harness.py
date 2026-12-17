@@ -34,6 +34,17 @@ local function frame(name)
   f.Hide = function(self) self._shown = false end
   f.IsShown = function(self) return self._shown end
   f.GetPoint = function() return "RIGHT", nil, "RIGHT", -60, 60 end
+  -- local patch (target buttons): layout + secure attributes
+  f._attrs = {}
+  f.SetAttribute = function(self, k, v) self._attrs[k] = v end
+  f.GetAttribute = function(self, k) return self._attrs[k] end
+  f.GetLeft = function() return 100 end
+  f.GetTop = function() return 500 end
+  f.GetWidth = function() return 222 end
+  f.GetHeight = function() return 15 end
+  f.GetEffectiveScale = function() return 1 end
+  f.GetFrameLevel = function() return 5 end
+  f.GetFrameStrata = function() return "LOW" end
   f.CreateTexture = function() return mock("tex") end
   f.SetText = function(self, t) self.text = t end
   f.GetText = function(self) return self.text or "" end
@@ -59,6 +70,12 @@ GameTooltip = frame("GameTooltip")
 GameTooltip_Hide = function() end
 DEFAULT_CHAT_FRAME = { AddMessage = function(_, m) print("[chat] " .. m) end }
 C_Timer = { After = function(_, fn) fn() end, NewTicker = function() end }
+Logout = function() end
+Quit = function() end
+hooksecurefunc = function(name, fn)
+  local orig = _G[name]
+  _G[name] = function(...) local r = { orig(...) }; fn(...); return unpack(r) end
+end
 SOUNDKIT = {}
 PlaySound = function() end
 time = os.time
@@ -84,7 +101,9 @@ GetBindLocation = function() return "Sentinel Hill" end
 UnitCharacterPoints = function() return 1 end
 UnitIsDeadOrGhost = function() return false end
 IsInGroup = function() return false end
-InCombatLockdown = function() return false end
+IN_COMBAT = false
+InCombatLockdown = function() return IN_COMBAT end
+IsShiftKeyDown = function() return SHIFT_DOWN or false end
 ReloadUI = function() RELOADED = true end
 GetInventoryItemLink = function(_, slot)
   if slot == 6 then return "|cffffffff|Hitem:4680:0|h[Cracked Leather Belt]|h|r" end
@@ -146,6 +165,15 @@ C_QuestLog = {
   GetQuestObjectives = function(id) return { { text = "Defias Trapper slain: 7/15", finished = false } } end,
   GetTitleForQuestID = function(id) return "Quest " .. id end,
 }
+-- quest-log reward stubs (local patch: upgrade scoring)
+GetNumQuestLogChoices = function() return 2 end
+GetNumQuestLogRewards = function() return 0 end
+GetQuestLogSelection = function() return 0 end
+SelectQuestLogEntry = function(i) SELECTED_QUEST = i end
+GetQuestLogItemLink = function(kind, j)
+  if kind == "choice" and j == 1 then return "|cff1eff00|Hitem:6087::|h[Chausses of Westfall]|h|r" end
+  if kind == "choice" and j == 2 then return "|cffffffff|Hitem:4680:0|h[Cracked Leather Belt]|h|r" end
+end
 C_Map = {
   GetBestMapForUnit = function() return 1436 end,
   GetPlayerMapPosition = function() return { GetXY = function() return 0.5612, 0.4721 end } end,
@@ -274,6 +302,7 @@ def main():
                          text=True, env=env)
     assert bad.returncode != 0 and "unknown key 'txt'" in bad.stderr, bad.stderr
     print("validation rejects bad goal: ok")
+    (proj / "lookups.json").write_text("[6087]", encoding="utf-8")  # local patch: item lookup queue
     (tmp / "goal.json").write_text(json.dumps(goal), encoding="utf-8")
     run_wl(["goal", "Testchar-Realm", str(tmp / "goal.json")])
     run_wl(["verdict", "Testchar-Realm", "6087", "Upgrade: replaces nothing, equip over your empty legs"])
@@ -559,7 +588,74 @@ def main():
     lua.execute("UnitOnTaxi = nil")
     g.SlashCmdList.WOWLINK("sync off to Redridge")
     assert g.RELOADED and notes[len(notes)].text == "off to Redridge"
+    # local patch: broad raw dump (lockouts, reps, pvp, currencies, keyring, spells, companions, titles)
+    lua.execute("""
+      GetNumSavedInstances = function() return 2 end
+      GetSavedInstanceInfo = function(i)
+        if i == 1 then return "Onyxia's Lair", 7798767, 3600, 9, true, false, false, true, 40, "40 Player", 1, 0 end
+        return "The Barrow Deeps", 7833727, 7200, 3, true, false, false, true, 10, "10 Player", 8, 3
+      end
+      RequestRaidInfo = function() RAIDINFO_REQUESTED = true end
+      local facs = { {"Alliance", true, true}, {"Stormwind", false}, {"Argent Dawn", false} }
+      local collapsed = true
+      GetNumFactions = function() return collapsed and 1 or 3 end
+      GetFactionInfo = function(i)
+        local f = facs[i]; if not f then return nil end
+        if f[2] then return f[1], "", 0, 0, 0, 0, false, false, true, collapsed, false, false, false, 469 end
+        return f[1], "desc", 5, 3000, 9000, 4500 + i, false, true, false, false, true, false, true, 70 + i
+      end
+      ExpandFactionHeader = function(i) collapsed = false end
+      CollapseFactionHeader = function(i) collapsed = true end
+      UnitPVPRank = function() return 7 end
+      GetPVPRankInfo = function(r) return "Knight", 2 end
+      GetPVPLifetimeStats = function() return 62, 0, 7 end
+      GetPVPThisWeekStats = function() return 5, 1200 end
+      KEYRING_CONTAINER = -2
+      local realSlots = GetContainerNumSlots
+      GetNumSpellTabs = function() return 1 end
+      GetSpellTabInfo = function(t) return "General", "icon", 0, 2 end
+      GetSpellBookItemName = function(k) return ({"Attack", "Mount: Swift Gnome"})[k], "" end
+      GetSpellBookItemInfo = function(k) return "SPELL", 6603 + k end
+      GetNumCompanions = function(kind) return kind == "CRITTER" and 1 or 0 end
+      GetCompanionInfo = function(kind, i) return 7395, "Cockatiel", 10391, "icon", false end
+      GetNumTitles = function() return 3 end
+      IsTitleKnown = function(i) return i == 2 end
+      GetTitleName = function(i) return "Knight" end
+      GetQuestResetTime = function() return 3600 end
+    """)
     g.FIRE("PLAYER_LOGOUT")
+    # local patch: quest-log rewards + lookup queue land in the item cache
+    assert "WowLink_Lookups = {6087}" in (proj / "WowLink" / "Inbox.lua").read_text(encoding="utf-8")
+    ic = g.WowLinkDB.itemCache
+    assert ic[6087].ilvl == 21 and ic[6087].slot == "LEGS" and ic[6087].stats.AGILITY == 5, "lookup cached"
+    qr = g.WowLinkDB.chars["Testchar-Realm"].snapshot.questRewards
+    some = [k for k in qr.keys()][0]
+    assert qr[some].choices[1] == 6087 and qr[some].choices[2] == 4680, "quest choices recorded"
+    print("quest rewards + item lookups: ok")
+    raw = g.WowLinkDB.chars["Testchar-Realm"].snapshot.raw
+    assert raw and g.RAIDINFO_REQUESTED, "raw dump written, raid info requested"
+    assert raw.saved[1][1] == "Onyxia's Lair" and raw.saved[2][12] == 3 and raw.saved[1].expires > 0, "lockouts"
+    assert len(raw.reps) == 3 and raw.reps[3][1] == "Argent Dawn" and raw.reps[3][14] == 73, "reps (headers expanded)"
+    assert g.GetNumFactions() == 1, "collapsed header restored"
+    assert raw.pvp.rank[1] == 7 and raw.pvp.rankInfo[1] == "Knight" and raw.pvp.lifetime[1] == 62, "pvp"
+    assert raw.spells[1].list[2][1] == "Mount: Swift Gnome" and raw.companions.CRITTER[1][2] == "Cockatiel"
+    assert raw.titles[1][2] == "Knight" and raw.resets.daily[1] == 3600
+    assert raw.keyring is not None, "keyring read"
+    ser = g.SERIALIZE("WowLinkDB", g.WowLinkDB)
+    # Forever exposes the modern reputation/spellbook APIs: the fallbacks must fill the same lists
+    lua.execute("""
+      GetNumFactions, GetFactionInfo, GetNumSpellTabs = nil, nil, nil
+      C_Reputation = { GetNumFactions = function() return 1 end,
+        GetFactionDataByIndex = function(i) return { name = "Argent Dawn", factionID = 529, reaction = 5, currentStanding = 4146 } end }
+      Enum = Enum or {}; Enum.SpellBookSpellBank = { Player = 0 }
+      C_SpellBook = { GetNumSpellBookSkillLines = function() return 1 end,
+        GetSpellBookSkillLineInfo = function() return { name = "General", itemIndexOffset = 0, numSpellBookItems = 1 } end,
+        GetSpellBookItemInfo = function(k) return { name = "Attack", spellID = 6603 } end }
+    """)
+    raw2 = g.WowLink.ReadRaw()
+    assert raw2.reps[1][1] == "Argent Dawn" and raw2.reps[1][2] == 529 and raw2.spells[1].list[1][3] == 6603, "modern API fallbacks"
+    raw_kb = len(g.SERIALIZE("X", raw)) / 1024
+    print(f"raw dump: ok ({raw_kb:.1f} KB of {len(ser) / 1024:.0f} KB in the mock save)")
 
     (sv_dir / "WowLink.lua").write_text(g.SERIALIZE("WowLinkDB", g.WowLinkDB), encoding="utf-8")
     (tmp / "Logs" / "WoWChatLog.txt").write_text(
@@ -688,6 +784,30 @@ def main():
     lua2.execute("_xpmax, _invlink = UnitXPMax, GetInventoryItemLink; UnitXPMax = function() return 0 end; GetInventoryItemLink = function() return nil end; time = function() return 1999999999 end")
     g2.WowLink.Snapshot(g2.WowLink)
     assert g2.WowLinkDB.chars["Testchar-Realm"].snapshot.t == good_t, "blank logout kept the last good snapshot"
+    lua2.execute("time = os.time")
+    # local patch (12-17, auto-snapshot): source tag, dropped blank read recorded, Logout hook, throttled refresh
+    cs = g2.WowLinkDB.chars["Testchar-Realm"]
+    assert cs.snapshot.src == "sync", "plain Snapshot() is a sync"
+    assert cs.snapshotSkipped and cs.snapshotSkipped.t == 1999999999, "blank read recorded as skipped"
+    lua2.execute("UnitXPMax, GetInventoryItemLink = _xpmax, _invlink; time = function() return 2000000000 end")
+    g2.Logout()
+    assert cs.snapshot.src == "logout" and cs.snapshot.t == 2000000000, "Logout() takes a snapshot first"
+    lua2.execute("time = function() return 2000000100 end")
+    g2.FIRE("ZONE_CHANGED_NEW_AREA")
+    assert cs.snapshot.src == "logout", "refresh throttled within 15 minutes"
+    lua2.execute("time = function() return 2000001000 end; IN_COMBAT = true")
+    g2.FIRE("ZONE_CHANGED_NEW_AREA")
+    assert cs.snapshot.src == "logout", "no refresh in combat"
+    lua2.execute("IN_COMBAT = false")
+    g2.FIRE("PLAYER_LEVEL_UP", 7)
+    assert cs.snapshot.src == "refresh" and cs.snapshot.t == 2000001000, "throttled refresh after 15 minutes"
+    lua2.execute("time = function() return 2000001010 end")
+    g2.FIRE("PLAYER_CAMPING")
+    assert cs.snapshot.src == "camp", "camp timer start snapshots without throttle"
+    g2.Quit()
+    assert cs.snapshot.src == "quit"
+    lua2.execute("time = os.time")
+    print("auto-snapshot (logout/quit hooks, camp, throttled refresh): ok")
     # goal slots: a craft goal beside the quest goal, each with its own progress; mode switch and auto mode
     wl2, c2 = g2.WowLink, g2.WowLinkDB.chars["Testchar-Realm"]
     ok, msg = wl2.ImportReply(wl2, json.dumps({"slot": "craft", "title": "Blacksmithing to 200", "steps": [
@@ -733,6 +853,123 @@ def main():
     assert "Mithril to 225" in out
     out = run_wl(["chars"])
     assert "[craft]" in out and "[quest]" in out, out
+    # local patch (target buttons): steps with "target" get a secure click-to-target overlay
+    bad = subprocess.run([sys.executable, str(proj / "tools" / "wl.py"), "goal", "Testchar-Realm", "-"],
+                         input=json.dumps({"title": "x", "steps": [{"text": "a", "target": "Bob\n/cast Fireball"}]}),
+                         capture_output=True, text=True, env=env)
+    assert bad.returncode != 0 and "target must be just the name" in bad.stderr, bad.stderr
+    g2.SlashCmdList.WOWLINK("mode quest")
+    ok, msg = wl2.ImportReply(wl2, json.dumps({"title": "Kill Hagg", "steps": [
+        {"text": "Kill Hagg Taurenbane", "target": "Hagg Taurenbane"},
+        {"text": "Hand in at the Crossroads"},
+        {"text": "Talk to Thork", "target": "Thork|cffff0000\n/run x"}]}))
+    assert ok and wl2.goal.title == "Kill Hagg", msg
+    b1, b3 = g2.WowLinkTargetButton1, g2.WowLinkTargetButton3
+    assert b1 and b1._shown and b1._attrs["macrotext"] == "/targetexact Hagg Taurenbane", "target button for step 1"
+    assert b1._attrs["*type3"] == "macro" and "type1" not in b1._attrs and b1.index == 1, "middle-click only"
+    assert g2.WowLinkTargetButton2 is None, "no button for a step without a target"
+    assert b3._shown and "\n" not in b3._attrs["macrotext"] and "|" not in b3._attrs["macrotext"], b3._attrs["macrotext"]
+    tip = []
+    g2.GameTooltip.AddLine = lambda self, t, *a: tip.append(t)
+    b1._scripts.OnEnter(b1)
+    assert any("Middle-click: target Hagg Taurenbane" in t for t in tip), tip
+    assert any(t.startswith("Click: tick") for t in tip), tip
+    st3 = g2.WowLinkDB.chars["Testchar-Realm"].goalState
+    b1._scripts.PostClick(b1, "LeftButton", True)   # key down half: ignored
+    assert not st3.done[1]
+    b1._scripts.PostClick(b1, "MiddleButton", False)  # middle = secure target only
+    assert not st3.done[1], "middle-click targets, doesn't tick"
+    b1._scripts.PostClick(b1, "LeftButton", False)
+    assert st3.done[1], "left-click ticks"
+    # in combat secure buttons can't change: the new goal waits for PLAYER_REGEN_ENABLED
+    lua2.execute("IN_COMBAT = true")
+    ok, msg = wl2.ImportReply(wl2, json.dumps({"title": "Next", "steps": [{"text": "Kill Gazz'uz", "target": "Gazz'uz"}]}))
+    assert ok and b1._attrs["macrotext"] == "/targetexact Hagg Taurenbane" and b3._shown, "no secure changes in combat"
+    lua2.execute("IN_COMBAT = false")
+    g2.FIRE("PLAYER_REGEN_ENABLED")
+    assert b1._attrs["macrotext"] == "/targetexact Gazz'uz" and not b3._shown, "buttons catch up after combat"
+    (proj / "g.json").write_text(json.dumps({"title": "T", "steps": [{"text": "Kill Hagg", "target": "Hagg Taurenbane"}]}), encoding="utf-8")
+    run_wl(["goal", "Testchar-Realm", str(proj / "g.json")])
+    assert 'target = "Hagg Taurenbane"' in (proj / "WowLink" / "Inbox.lua").read_text(encoding="utf-8")
+    print("target buttons: ok")
+    # local patch (hub sheets, owner 12-16): route sheet + hub sheets, auto-open on arrival, next-sheet handover
+    bundle = {
+        "route": {"title": "Route: Org, Crossroads", "steps": [
+            {"text": "Orgrimmar sheet", "sheet": "org", "check": {"sheet": "org"}},
+            {"text": "Hearth Crossroads: xroads-1, xroads-2", "sheet": "xroads-1", "check": {"sheet": ["xroads-1", "xroads-2"]}}]},
+        "sheets": {
+            "org": {"title": "Org", "hub": "Orgrimmar", "at": ["Orgrimmar"], "next": "route", "steps": [{"text": "Repair"}]},
+            "xroads-1": {"title": "Xroads 1/2", "at": ["The Crossroads"], "next": "xroads-2", "steps": [{"text": "Kill raptors"}]},
+            "xroads-2": {"title": "Xroads 2/2", "at": ["The Crossroads"], "next": "route", "steps": [{"text": "Kill harpies"}]},
+        }}
+    bad = subprocess.run([sys.executable, str(proj / "tools" / "wl.py"), "sheets", "Testchar-Realm", "-"],
+                         input=json.dumps({"sheets": {"a": {"title": "A", "next": "nowhere", "steps": [{"text": "x"}]}}}),
+                         capture_output=True, text=True, env=env)
+    assert bad.returncode != 0 and "isn't in the bundle" in bad.stderr, bad.stderr
+    (proj / "sheets.json").write_text(json.dumps(bundle), encoding="utf-8")
+    out = run_wl(["sheets", "Testchar-Realm", str(proj / "sheets.json")])
+    assert "removed sheet [quest]" in out and "[xroads-2]" in out, out
+    assert (proj / "goals" / "Testchar-Realm.craft.json").exists(), "craft is kept"
+    inbox = (proj / "WowLink" / "Inbox.lua").read_text(encoding="utf-8")
+    assert '"route",' in inbox and inbox.index('"org",') < inbox.index('"xroads-1",') < inbox.index('"xroads-2",'), inbox
+    (sv_dir / "WowLink.lua").write_text(g2.SERIALIZE("WowLinkDB", g2.WowLinkDB), encoding="utf-8")
+    lua3 = lupa.LuaRuntime(unpack_returned_tuples=True)
+    lua3.execute(STUBS)
+    lua3.execute((sv_dir / "WowLink.lua").read_text(encoding="utf-8"))
+    for name in ("Inbox.lua", "Core.lua", "Tracker.lua", "Chat.lua"):
+        lua3.execute((proj / "WowLink" / name).read_text(encoding="utf-8"))
+    g3 = lua3.globals()
+    lua3.execute('SUB = "Sentinel Hill"; GetSubZoneText = function() return SUB end; GetMinimapZoneText = GetSubZoneText; '
+                 'ON_TAXI = false; UnitOnTaxi = function() return ON_TAXI end; IsResting = function() return false end')
+    g3.FIRE("ADDON_LOADED", "WowLink")
+    g3.FIRE("PLAYER_LOGIN")
+    wl3, c3 = g3.WowLink, g3.WowLinkDB.chars["Testchar-Realm"]
+    names = list(wl3.SlotNames(wl3).values())
+    assert names == ["route", "org", "xroads-1", "xroads-2", "craft"], names
+    wl3.SetSlot(wl3, "route")
+    # arrive in Orgrimmar: the org sheet opens
+    g3.STATE.zone = "Orgrimmar"; lua3.execute('SUB = "Valley of Strength"')
+    g3.FIRE("ZONE_CHANGED_NEW_AREA")
+    assert wl3.slot == "org", wl3.slot
+    wl3.SetSlot(wl3, "route")          # manual pick in the same hub sticks
+    g3.FIRE("ZONE_CHANGED")
+    assert wl3.slot == "route", "manual pick not undone inside the same hub"
+    wl3.SetSlot(wl3, "org")
+    wl3.StepClick(wl3, 1)              # finish the org sheet: hands back to the route
+    assert wl3.SheetDone(wl3, "org") and wl3.slot == "route", wl3.slot
+    assert c3.goalState.done[1], "route step for org ticks itself"
+    # resting in Org with no open hub sheet: craft
+    lua3.execute("IsResting = function() return true end")
+    g3.FIRE("PLAYER_UPDATE_RESTING")
+    assert wl3.slot == "craft"
+    g3.FIRE("PLAYER_REGEN_DISABLED")
+    assert wl3.slot == "route", "combat goes back to the last quest sheet, not 'quest'"
+    lua3.execute("IsResting = function() return false end")
+    # flying into the Crossroads: nothing while on the taxi, xroads-1 on landing
+    g3.STATE.zone = "The Barrens"; lua3.execute('SUB = "The Crossroads"; ON_TAXI = true')
+    g3.FIRE("ZONE_CHANGED")
+    assert wl3.slot == "route", "no switch mid-flight"
+    lua3.execute("ON_TAXI = false")
+    g3.FIRE("PLAYER_CONTROL_GAINED")
+    assert wl3.slot == "xroads-1", wl3.slot
+    wl3.StepClick(wl3, 1)
+    assert wl3.slot == "xroads-2", "xroads-1 hands over to xroads-2"
+    wl3.StepClick(wl3, 1)
+    assert wl3.slot == "route" and c3.goalState.done[2] and c3.goalState.completed, "hub done, route complete"
+    # route step with a sheet: click opens it, shift-click ticks
+    msgs = []
+    g3.DEFAULT_CHAT_FRAME.AddMessage = lambda self, m: msgs.append(m)
+    g3.SlashCmdList.WOWLINK("sheets")
+    assert any("xroads-2" in m and "done" in m for m in msgs), msgs
+    wl3.StepClick(wl3, 2)
+    assert wl3.slot == "xroads-1"
+    (sv_dir / "WowLink.lua").write_text(g3.SERIALIZE("WowLinkDB", g3.WowLinkDB), encoding="utf-8")
+    out = run_wl(["status"])
+    assert "Sheets: route DONE | org DONE | *xroads-1 DONE | xroads-2 DONE | craft" in out, out
+    # re-writing unchanged sheets keeps their ids (and ticks)
+    out = run_wl(["sheets", "Testchar-Realm", str(proj / "sheets.json")])
+    assert out.count("unchanged, progress kept") == 4, out
+    print("hub sheets: ok")
     print("\nALL OK")
 
 

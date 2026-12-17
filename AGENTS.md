@@ -42,6 +42,7 @@ in game like a quest in the objective tracker. You are a coach, not a bot.
 | `nodes [TEXT] [--herb\|--mining]` | Ore and herb spots the player has gathered (recorded when a Mining or Herb Gathering cast succeeds): node type, zone, map coordinates, times gathered. `TEXT` filters by zone or node name and lists coordinates. Use it to plan gathering routes; coordinates are safe for waypoints. Minimap tracking blips can't be recorded. |
 | `done ID...` | Whether quests are turned in, in the log, or neither. |
 | `goal CHAR FILE` or `-` for stdin | Set a new goal. Validates, archives the old one to `goals/history/`, rewrites `Inbox.lua`. `--keep-id` revises in place and keeps progress; use it only when step order is unchanged or steps are appended. `--slot craft` sets the goal in another slot (default `quest`); see Goal slots. `--clip` also copies it to the clipboard so the player can load it with `/wl paste` without a reload (manual ticks start fresh). |
+| `sheets CHAR FILE` | Write a route sheet + hub sheets in one go (see Hub sheets). |
 | `show CHAR` / `clear CHAR` | Print or remove a goal (`--slot NAME` for a slot other than `quest`). |
 | `verdict CHAR ITEMID "text"` | One line (90 chars max) shown in that item's tooltip in game. Start with `Upgrade:`, `Equip:`, `Keep:`, `Sell:`, `Vendor:` or `Skip:`; the color follows the first word. `--clear` removes it. Items `loot` marks tradeable (Bind on Equip greens and blues especially) get `Sell:` and a pointer to the Auction House; `Vendor:` is for soulbound items and junk. With Auctionator installed, items carry `AH ~price` (and how many days ago it was seen): suggest a listing price, and treat old prices as rough. |
 
@@ -68,6 +69,8 @@ in game like a quest in the objective tracker. You are a coach, not a bot.
   Conditions: `level`, `quest` (turned in), `questInLog` (picked up or turned in), `item` + `count`,
   `money` (copper), `skill` + `rank` (e.g. `"First Aid"`, 75), `zone` (uiMapID or zone/subzone name),
   `flight` (part of a flight path's name, e.g. `"Stonard"`; `status` lists the known ones once the player has opened a flight map).
+- `target` (optional, LOCAL PATCH): exact NPC/mob name. In game, middle-click on that step runs
+  `/targetexact <name>` (secure macro button, set up out of combat only); left-click still ticks.
 - `waypoint` uses uiMapID and 0-100 coordinates, like guide coordinates. The current step's waypoint is set
   automatically: TomTom's arrow when TomTom is installed, otherwise the game's map pin and supertrack
   arrow. WowLink removes its own waypoint when the step changes or the goal is done.
@@ -84,6 +87,26 @@ in town). One shows at a time, each keeps its own progress, and `status` shows t
 plus the others. The player switches with the tracker's mode link or `/wl mode`; auto mode
 (`/wl automode`, on by default) shows `quest` on entering combat and `craft` on starting to rest
 (an inn or a capital city) or opening a crafting profession window (not First Aid or Cooking). Put a profession plan in `craft` rather than replacing the quest goal.
+
+## Hub sheets (local patch, owner 12-16)
+
+Slots can be any name (lowercase letters, digits, `-`, max 16), so a route can run as **sheets**:
+a `route` sheet that links hub sheets in play order, one or more sheets per quest hub (12 steps
+each, so `xroads-1`, `xroads-2` take a hub past 12 steps), plus `craft`. Write them all at once:
+
+    python tools/wl.py sheets CHAR bundle.json      # {"route": GOAL, "sheets": {"org": GOAL, "xroads-1": GOAL, ...}}
+
+Usually built by `wh.py sheets CHAR plan.json` in wowhelper (it groups the plan's steps by hub).
+Extra goal keys: `at` (exact zone/subzone names where the sheet opens by itself on arrival, e.g.
+`["The Crossroads"]`), `next` (sheet to open when this one is done; `route` = hub done), `hub`
+(display name). Extra step keys: `sheet` (clicking the step opens that sheet; shift-click ticks)
+and `check.sheet` (a name or list: ticks when those sheets are finished). `wl.py sheets` removes
+(archives) sheets the bundle doesn't name, except `craft`; a sheet whose step texts are unchanged
+keeps its id and the player's ticks. In game: `/wl sheets` lists them with progress (also
+right-click the [mode] link), `/wl mode NAME` opens one; arriving at a hub (never mid-flight)
+opens its first open sheet unless he already picked one there; combat goes back to the last
+non-craft sheet; resting shows craft only where no hub sheet is open. `status` prints a
+`Sheets:` progress line.
 
 ## Rules for coaching
 

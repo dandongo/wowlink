@@ -12,6 +12,7 @@
                                                         FILE may be a whole AI reply containing a ```json block.
                                                         --slot: which goal (default quest; e.g. craft); the player
                                                         switches between them in game. --clip: also copy it for /wl paste
+  python tools/wl.py sheets CHAR FILE|- [--keep NAME]   write a route sheet + hub sheets at once (local patch, hub sheets)
   python tools/wl.py show CHAR [--slot NAME]            print a goal's JSON
   python tools/wl.py clear CHAR [--slot NAME]           remove a goal
   python tools/wl.py loot [CHAR] [--all]                recent drops with stats vs. equipped, plus live chat-log loot
@@ -384,6 +385,58 @@ def ago(t):
     return f"{round(d / 86400)}d ago"
 
 
+def hearth_cd(s):
+    """Hearthstone cooldown as of the snapshot, projected to now."""
+    cd = s.get("hearthCD")
+    if cd is None:
+        return " (cooldown unknown: addon too old or API missing)"
+    if cd < 0:
+        return " (no Hearthstone in bags)"
+    left = (s.get("t") or 0) + cd - time.time()
+    if left <= 0:
+        return " (ready)" if cd == 0 else " (ready now; was on cooldown at snapshot)"
+    return f" (cooldown ~{max(1, round(left / 60))}m left)"
+
+
+WELL_RESTED_ALERT = 45 * 60
+
+
+def buffs(s):
+    """Player buffs at snapshot (local patch, rule 5r). Shows time left at the snapshot and projected to now;
+    whether buffs tick down while logged out is unverified, so both are shown."""
+    b = s.get("buffs")
+    if b is None:
+        return "buffs unknown (addon not refreshed)"
+    if not b:
+        return "no buffs"
+    age = max(0, time.time() - (s.get("t") or time.time()))
+    parts = []
+    for x in b:
+        n = x.get("name") or "?"
+        if x.get("stacks"):
+            n += f" x{x['stacks']}"
+        left = x.get("secsLeft")
+        if left is not None:
+            proj = max(0, left - age)
+            n += f" {round(left / 60)}m" + (f" (~{round(proj / 60)}m now if it ticks offline)" if age > 120 else "")
+            if "rested" in (x.get("name") or "").lower() and "well" in (x.get("name") or "").lower() and min(left, proj if age > 120 else left) < WELL_RESTED_ALERT:
+                n += " !! under 45m: refresh with the sleeping bag (not in cities/inns, 60m cooldown)"
+        parts.append(n)
+    bag = s.get("bagCD")
+    if bag is not None and bag >= 0:
+        left = (s.get("t") or 0) + bag - time.time()
+        parts.append("sleeping bag " + ("ready" if left <= 0 else f"cooldown ~{max(1, round(left / 60))}m"))
+    return "buffs: " + ", ".join(parts)
+
+
+def durability(s):
+    """Lowest and average gear durability at snapshot (local patch)."""
+    d = s.get("durability")
+    if not d:
+        return "durability unknown (addon not refreshed)"
+    return f"durability lowest {d.get('min')}% ({d.get('worst')}), avg {d.get('avg')}%"
+
+
 def coins(c):
     c = int(c or 0)
     g, s, cp = c // 10000, (c // 100) % 100, c % 100
@@ -418,8 +471,10 @@ def char_goals(key, c):
     imp = c.get("imported")  # earlier addon versions: one pasted goal
     if isinstance(imp, dict) and imp.get("steps"):
         pasted.setdefault(imp.get("slot") or DEFAULT_SLOT, imp)
+    cut = (goals.get(ROUTE_SLOT) or {}).get("updated", 0)   # hub sheets: a route sheet replaces older pastes (not craft)
     for slot, g in pasted.items():
-        if isinstance(g, dict) and g.get("steps") and (slot not in goals or g.get("updated", 0) >= goals[slot].get("updated", 0)):
+        if isinstance(g, dict) and g.get("steps") and (slot == "craft" or g.get("updated", 0) > cut) \
+                and (slot not in goals or g.get("updated", 0) >= goals[slot].get("updated", 0)):
             goals[slot] = g
     states = c.get("goalStates") or {}
     if not states and c.get("goalState"):
@@ -431,7 +486,7 @@ def active_slot(c, goals):
     want = c.get("slot") or DEFAULT_SLOT
     if want in goals:
         return want
-    order = sorted(goals, key=lambda k: ({"quest": 0, "craft": 1}.get(k, 9), k))
+    order = sheet_order({k: v[0] for k, v in goals.items()})
     return order[0] if order else want
 
 
@@ -445,9 +500,37 @@ def parse_slot(args):
             continue
         rest.append(args[i])
         i += 1
-    if not re.fullmatch(r"[a-z]{1,12}", slot):
-        die("slot names are letters only, e.g. quest, craft")
+    if not SHEET_RE.fullmatch(slot):
+        die("sheet/slot names: lowercase letters, digits and '-', starting with a letter, max 16 (e.g. quest, craft, route, xroads-2)")
     return slot, rest
+
+
+# LOCAL PATCH (hub sheets, owner 12-16): a character's goals are "sheets" (slots): a route sheet that links hub
+# sheets in order, one or more sheets per hub (12 steps each), plus craft. Hub sheets carry "at" (zone/subzone
+# names; arriving there opens the sheet) and "next" (the sheet to open when it's done; "route" when the hub is done).
+SHEET_RE = re.compile(r"[a-z][a-z0-9-]{0,15}")
+ROUTE_SLOT = "route"
+
+
+def sheet_order(slots):
+    """Sheet names in play order: route, then the sheets the route links (and their next chains), the rest, craft."""
+    order = []
+    def add(n):
+        if n in slots and n not in order:
+            order.append(n)
+            nx = (slots[n] or {}).get("next")
+            if nx and nx != ROUTE_SLOT:
+                add(nx)
+    add(ROUTE_SLOT) if ROUTE_SLOT in slots else None
+    for st in (slots.get(ROUTE_SLOT) or {}).get("steps") or []:
+        refs = [st.get("sheet")] + list(((st.get("check") or {}).get("sheet") or []) if isinstance(
+            (st.get("check") or {}).get("sheet"), list) else [(st.get("check") or {}).get("sheet")])
+        for r in refs:
+            if r:
+                add(r)
+    for n in sorted(slots, key=lambda k: ({"quest": 0, "craft": 2}.get(k, 1), k)):
+        add(n)
+    return order
 
 
 # ---------------------------------------------------------------- snapshot history (for `changes`)
@@ -544,7 +627,7 @@ def fmt_steps(goal, st):
             mark, first = "[>] current", False
         else:
             mark = "[ ]"
-        lines.append(f"  {i}. {mark} {step['text']}")
+        lines.append(f"  {i}. {mark} {step['text']}" + (f"  (target: {step['target']})" if step.get("target") else ""))
     return lines
 
 
@@ -567,9 +650,10 @@ def cmd_status(args):
     age = time.time() - s.get("t", 0)
     w(f"# {key}: level {s.get('level')} {s.get('race', '')} {s.get('class', '')}  (snapshot {ago(s.get('t'))})")
     if age > 1800:
-        w(f"!! Snapshot is {ago(s.get('t'))} old. If they're playing now, ask them to /wl sync first.")
+        w(f"Snapshot is {ago(s.get('t'))} old. Character facts from the last logout stay current; only if they're playing this character now, ask them to /wl sync first.")
     xp, xpmax = s.get("xp") or 0, s.get("xpMax") or 1
-    w(f"XP {xp}/{xpmax} ({100 * xp // max(xpmax, 1)}%), rested {s.get('rested') or 0}  |  money {coins(s.get('money'))}  |  hearth {s.get('hearth')}")
+    w(f"XP {xp}/{xpmax} ({100 * xp // max(xpmax, 1)}%), rested {s.get('rested') or 0}  |  money {coins(s.get('money'))}  |  hearth {s.get('hearth')}{hearth_cd(s)}  |  {durability(s)}")
+    w(buffs(s))
     loc = s.get("zone", "?") + (f" > {s['subzone']}" if s.get("subzone") else "")
     if s.get("mapID"):
         loc += f"  [map {s['mapID']} {s.get('mapName', '')}" + (f", in {s['parentMap']}" if s.get("parentMap") else "") + "]"
@@ -594,7 +678,17 @@ def cmd_status(args):
             w(f"  GOAL COMPLETE {ago(st['completed'])}")
     else:
         w("## No current goal")
-    for other in sorted(goals):
+    order = sheet_order({k: v[0] for k, v in goals.items()})
+    if len(goals) > 2 or ROUTE_SLOT in goals:
+        def prog(n):
+            og, ost = goals[n]
+            if ost.get("id") != og.get("id"):
+                return f"{n} (not in game yet)"
+            d = ost.get("done") or {}
+            nd = sum(1 for v in (d.values() if isinstance(d, dict) else d) if v)
+            return f"{n} DONE" if ost.get("completed") else f"{n} {nd}/{len(og['steps'])}"
+        w("Sheets: " + " | ".join(("*" if n == slot else "") + prog(n) for n in order) + "   (* = on show)")
+    for other in order:
         if other == slot:
             continue
         og, ost = goals[other]
@@ -603,7 +697,7 @@ def cmd_status(args):
         ndone = sum(1 for v in (odone.values() if isinstance(odone, dict) else (odone or [])) if v)
         w(f"\n## Other goal [{other}] #{og['id']}: {og['title']}  ({ndone}/{len(og['steps'])} done"
           + ("" if osynced else ", not opened in game yet") + "; the player switches with the tracker's mode link)")
-        if "--full" in args:
+        if full:
             for line in fmt_steps(og, ost if osynced else {}):
                 w(line)
 
@@ -1094,7 +1188,8 @@ def cmd_verdict(args):
 # ---------------------------------------------------------------- goals
 
 CHECK_TYPES = {"level": int, "quest": int, "questInLog": int, "item": int, "count": int, "money": int,
-               "zone": (int, str), "skill": str, "rank": int, "flight": str}
+               "zone": (int, str), "skill": str, "rank": int, "flight": str,
+               "sheet": str}   # sheet: done when that sheet (or every sheet in a list) is finished in game
 
 
 def validate(g):
@@ -1109,8 +1204,15 @@ def validate(g):
                 errs.append(f"{where}: unknown key {k!r} (allowed: {', '.join(allowed)})")
         return True
 
-    if not keys(g, ["title", "summary", "steps", "tips"], "goal"):
+    if not keys(g, ["title", "summary", "steps", "tips", "at", "next", "hub"], "goal"):
         return errs
+    if "at" in g and not (isinstance(g["at"], list) and 0 < len(g["at"]) <= 8
+                          and all(isinstance(a, str) and 0 < len(a) <= 40 for a in g["at"])):
+        errs.append("goal.at must be a list of 1-8 zone/subzone names (exact in-game text, e.g. \"Camp Taurajo\")")
+    if "next" in g and not (isinstance(g["next"], str) and SHEET_RE.fullmatch(g["next"])):
+        errs.append("goal.next must be a sheet name (e.g. xroads-2, or route)")
+    if "hub" in g and not (isinstance(g["hub"], str) and 0 < len(g["hub"]) <= 30):
+        errs.append("goal.hub must be a short hub name (max 30 chars)")
     if not isinstance(g.get("title"), str) or not g["title"].strip():
         errs.append("goal.title is required")
     elif len(g["title"]) > 48:
@@ -1127,12 +1229,25 @@ def validate(g):
         errs.append("more than 12 steps: split it into a smaller goal")
     for i, s in enumerate(steps, 1):
         w = f"steps[{i}]"
-        if not keys(s, ["text", "detail", "check", "waypoint"], w):
+        if not keys(s, ["text", "detail", "check", "waypoint", "target", "sheet"], w):
             continue
         if not isinstance(s.get("text"), str) or not s["text"].strip():
             errs.append(f"{w}.text is required")
         if "detail" in s and not isinstance(s["detail"], str):
             errs.append(f"{w}.detail must be a string")
+        # LOCAL PATCH (target buttons, 12-14): unit name; clicking the step in game runs /targetexact <name>
+        if "target" in s:
+            t = s["target"]
+            if not isinstance(t, str) or not t.strip():
+                errs.append(f"{w}.target must be a non-empty string (exact NPC/mob name)")
+            elif len(t) > 60 or any(c in t for c in "\r\n|/"):
+                errs.append(f"{w}.target must be just the name: max 60 chars, no newlines, '|' or '/'")
+        if "sheet" in s and not (isinstance(s["sheet"], str) and SHEET_RE.fullmatch(s["sheet"])):
+            errs.append(f"{w}.sheet must be a sheet name (clicking the step opens it)")
+        if isinstance(s.get("check"), dict) and isinstance(s["check"].get("sheet"), list):
+            if not s["check"]["sheet"] or not all(isinstance(x, str) and SHEET_RE.fullmatch(x) for x in s["check"]["sheet"]):
+                errs.append(f"{w}.check.sheet must be a sheet name or a list of them")
+            s = {**s, "check": {**s["check"], "sheet": "x"}}
         if "check" in s and keys(s["check"], list(CHECK_TYPES), f"{w}.check"):
             if not s["check"]:
                 errs.append(f"{w}.check is empty")
@@ -1156,7 +1271,7 @@ def validate(g):
 
 
 def render_inbox():
-    entries = {key: {"slots": slots} for key, slots in goal_files().items()}
+    entries = {key: {"slots": slots, "order": sheet_order(slots)} for key, slots in goal_files().items()}
     items, stamps = {}, {}
     for p in sorted(VERDICTS.glob("*.json")):
         v = json.loads(p.read_text(encoding="utf-8"))
@@ -1166,9 +1281,14 @@ def render_inbox():
         f"\t[{lua_str(k)}] = {{\n" + "".join(f"\t\t[{int(i)}] = {lua_str(t)},\n" for i, t in v.items()) + "\t},\n"
         for k, v in items.items()) + "}"
     body = to_lua(entries) if entries else "{\n}"
+    # LOCAL PATCH (wowhelper upgrade scoring): item ids the agent wants looked up in game
+    lk = ROOT / "lookups.json"
+    lookups = json.loads(lk.read_text(encoding="utf-8")) if lk.exists() else []
+    lookups_lua = "{" + ", ".join(str(int(i)) for i in lookups) + "}"
     text = ("-- Generated by tools/wl.py from goals/*.json and verdicts/*.json. Do not edit by hand.\n"
             f"WowLink_Inbox = {body}\n\nWowLink_Items = {items_lua}\n\n"
-            f"WowLink_ItemsUpdated = {to_lua(stamps) if stamps else '{}'}\n")
+            f"WowLink_ItemsUpdated = {to_lua(stamps) if stamps else '{}'}\n\n"
+            f"WowLink_Lookups = {lookups_lua}\n")
     inbox = inbox_path()
     inbox.write_text(text, encoding="utf-8", newline="\n")
     lua_ok = check_lua_file(inbox)
@@ -1214,20 +1334,10 @@ def cmd_goal(args):
         errs.append('verdicts must be {"itemID": "text up to 90 chars", ...}')
     if errs:
         die("goal rejected:\n  " + "\n  ".join(errs))
-    g = ascii_fix(g)
-    old = load_goal(key, slot)
-    cdata = (((db or {}).get("chars") or {}).get(key) or {})
-    sv_id = max([0] + [(st or {}).get("id") or 0 for st in (cdata.get("goalStates") or {}).values()]
-                + [(cdata.get("goalState") or {}).get("id") or 0])
-    if keep and old:
-        gid = old["id"]
-    else:
-        gid = max([old["id"] if old else 0, sv_id] + [x.get("id", 0) for x in (goal_files().get(key) or {}).values()]) + 1
-        if old:
-            archive_goal(key, slot, old)
-    goal = {"id": gid, "updated": int(time.time()), **g}
-    GOALS.mkdir(exist_ok=True)
-    goal_path(key, slot).write_text(json.dumps(goal, indent=2, ensure_ascii=False), encoding="utf-8")
+    if slot == DEFAULT_SLOT and goal_path(key, ROUTE_SLOT).exists():
+        print(f"Note: {key} runs on hub sheets (route + hub sheets). A quest goal shows beside them; to change the plan, "
+              "rewrite the sheets with wh.py sheets / wl.py sheets instead.")
+    goal, kept = store_goal(key, slot, g, keep, db)
     if verdicts:
         path = VERDICTS / f"{key}.json"
         data = json.loads(path.read_text(encoding="utf-8")) if path.exists() else {}
@@ -1236,8 +1346,8 @@ def cmd_goal(args):
         path.write_text(json.dumps(data, indent=2, ensure_ascii=False), encoding="utf-8")
         print(f"{len(verdicts)} item verdict(s) saved.")
     render_inbox()
-    print(f"Goal #{gid} for {key} [{slot}]: {goal['title']} ({len(goal['steps'])} steps)"
-          + (" [revised in place, progress kept]" if keep and old else ""))
+    print(f"Goal #{goal['id']} for {key} [{slot}]: {goal['title']} ({len(goal['steps'])} steps)"
+          + (" [revised in place, progress kept]" if kept else ""))
     if clip:
         paste = {k: goal[k] for k in ("title", "summary", "steps", "tips") if k in goal}
         paste["slot"] = slot
@@ -1251,10 +1361,116 @@ def cmd_goal(args):
     print("Player: type /wl sync in game (or /reload) to load it.")
 
 
-def archive_goal(key, slot, old):
+def store_goal(key, slot, g, keep, db, same_keeps=False):
+    """Write one goal/sheet file (new id, or same id with --keep-id). same_keeps: keep the id (and the player's
+    ticks) when the step texts are unchanged (wl.py sheets re-writes unchanged sheets in place)."""
+    g = ascii_fix(g)
+    old = load_goal(key, slot)
+    cdata = (((db or {}).get("chars") or {}).get(key) or {})
+    sv_id = max([0] + [(st or {}).get("id") or 0 for st in (cdata.get("goalStates") or {}).values()]
+                + [(cdata.get("goalState") or {}).get("id") or 0])
+    if same_keeps and old and [(x.get('text') or '').strip() for x in old.get('steps') or []] == \
+            [(x.get('text') or '').strip() for x in g.get('steps') or []]:
+        keep = True
+    if keep and old:
+        # local patch 12-12: ticks are stored by step position, so an in-place edit may only change details or
+        # append steps; inserting/reordering/rewording earlier steps would move ticks onto the wrong steps
+        ost = [(x.get("text") or "").strip() for x in old.get("steps") or []]
+        nst = [(x.get("text") or "").strip() for x in g.get("steps") or []]
+        st = ((cdata.get("goalStates") or {}).get(slot) or {})
+        ticked = st.get("id") == old["id"] and any(
+            v for v in (st.get("done") or {}).values()) if isinstance(st.get("done"), dict) else \
+            st.get("id") == old["id"] and any(st.get("done") or [])
+        if ticked and nst[:len(ost)] != ost:
+            print("--keep-id refused: steps were inserted, removed, reordered or reworded after the player "
+                  "ticked some, which would move the ticks. Writing a NEW goal id instead.")
+            keep = False
+    if keep and old:
+        gid = old["id"]
+        archive_goal(key, slot, old, revision=True)   # local patch 12-12: keep in-place revisions for course checks
+    else:
+        hist_ids = [int(m.group(1)) for m in (re.match(r"(?:.*-)?(\d+)$", p.stem.split(".")[0]) for p in (GOALS / "history" / key).glob("*.json")) if m] \
+            if (GOALS / "history" / key).exists() else []   # never reuse an id another sheet had
+        gid = max([old["id"] if old else 0, sv_id] + hist_ids + [x.get("id", 0) for x in (goal_files().get(key) or {}).values()]) + 1
+        if old:
+            archive_goal(key, slot, old)
+    goal = {"id": gid, "updated": int(time.time()), **g}
+    GOALS.mkdir(exist_ok=True)
+    goal_path(key, slot).write_text(json.dumps(goal, indent=2, ensure_ascii=False), encoding="utf-8")
+    return goal, bool(keep and old)
+
+
+def cmd_sheets(args):
+    """LOCAL PATCH (hub sheets, owner 12-16): write a route sheet + hub sheets in one go.
+    Bundle JSON: {"route": GOAL, "sheets": {"xroads-1": GOAL, ...}} (route optional). Sheets the bundle doesn't
+    name are archived and removed, except craft (and any named with --keep NAME). A sheet whose step texts are
+    unchanged keeps its id, so the player's ticks survive a re-write."""
+    keep_names = {"craft"}
+    rest, i = [], 0
+    while i < len(args):
+        if args[i] == "--keep" and i + 1 < len(args):
+            keep_names.add(args[i + 1].lower()); i += 2; continue
+        rest.append(args[i]); i += 1
+    if len(rest) != 2:
+        die("usage: wl.py sheets CHAR FILE.json|- [--keep NAME]")
+    db, _ = load_db()
+    key = resolve_char(rest[0], db, allow_new=True)
+    raw = sys.stdin.read() if rest[1] == "-" else Path(rest[1]).read_text(encoding="utf-8")
+    b = extract_json(raw)
+    if not isinstance(b, dict) or not isinstance(b.get("sheets"), dict) or not b["sheets"]:
+        die('bundle must be {"route": GOAL, "sheets": {"name": GOAL, ...}}')
+    sheets = dict(b["sheets"])
+    if b.get("route") is not None:
+        sheets = {ROUTE_SLOT: b["route"], **sheets}
+    errs = []
+    for name, g in sheets.items():
+        if not SHEET_RE.fullmatch(name) or name in ("craft",):
+            errs.append(f"{name!r}: bad sheet name (lowercase letters/digits/'-', not craft)")
+            continue
+        errs += [f"[{name}] {e}" for e in validate(g)]
+    names = set(sheets) | keep_names
+    for name, g in sheets.items():
+        if not isinstance(g, dict):
+            continue
+        refs = [g.get("next")] + [st.get("sheet") for st in g.get("steps") or [] if isinstance(st, dict)]
+        for st in g.get("steps") or []:
+            c = (st.get("check") or {}).get("sheet") if isinstance(st, dict) else None
+            refs += c if isinstance(c, list) else [c]
+        for r in refs:
+            if r and r not in names:
+                errs.append(f"[{name}] links to sheet {r!r}, which isn't in the bundle")
+        if name != ROUTE_SLOT and g.get("next") == name:
+            errs.append(f"[{name}] next points at itself")
+    if errs:
+        die("sheets rejected:\n  " + "\n  ".join(errs))
+    current = goal_files().get(key) or {}
+    for old in current:
+        if old not in sheets and old not in keep_names:
+            archive_goal(key, old, current[old], move=True)
+            print(f"  removed sheet [{old}] #{current[old].get('id')} (archived)")
+    for name in sheet_order(sheets):
+        goal, kept = store_goal(key, name, sheets[name], False, db, same_keeps=True)
+        hub = f"  at {', '.join(goal['at'])}" if goal.get("at") else ""
+        nx = f"  -> {goal['next']}" if goal.get("next") else ""
+        print(f"  [{name}] #{goal['id']}: {goal['title']} ({len(goal['steps'])} steps){hub}{nx}"
+              + ("  (unchanged, progress kept)" if kept else ""))
+    render_inbox()
+    print(f"{len(sheets)} sheet(s) for {key}. Player: /wl sync, then /wl sheets lists them in game.")
+
+
+
+def archive_goal(key, slot, old, revision=False, move=False):
     hist = GOALS / "history" / key
     hist.mkdir(parents=True, exist_ok=True)
     name = f"{old['id']:04d}.json" if slot == DEFAULT_SLOT else f"{slot}-{old['id']:04d}.json"
+    if revision:   # same id revised in place (--keep-id): NNNN.rev<updated>.json
+        name = name[:-5] + f".rev{old.get('updated') or int(time.time())}.json"
+    if move:   # take the goal file out of goals/ by renaming it into history (works where deleting doesn't)
+        dst = hist / name
+        if dst.exists():
+            dst = hist / (name[:-5] + f".moved{int(time.time())}.json")
+        goal_path(key, slot).rename(dst)
+        return
     (hist / name).write_text(json.dumps(old, indent=2, ensure_ascii=False), encoding="utf-8")
 
 
@@ -1283,8 +1499,7 @@ def cmd_clear(args):
     key = resolve_char(args[0] if args else None, db)
     p = goal_path(key, slot)
     if p.exists():
-        archive_goal(key, slot, json.loads(p.read_text(encoding="utf-8")))
-        p.unlink()
+        archive_goal(key, slot, json.loads(p.read_text(encoding="utf-8")), move=True)
     render_inbox()
     print(f"Cleared the {slot} goal for {key}.")
 
@@ -1927,7 +2142,7 @@ def trainer_line(e):
     return f"{e.get('name')}{rank}: {', '.join(bits)}"
 
 
-COMMANDS = {"changes": cmd_changes, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "show": cmd_show,
+COMMANDS = {"changes": cmd_changes, "status": cmd_status, "chars": cmd_chars, "done": cmd_done, "goal": cmd_goal, "sheets": cmd_sheets, "show": cmd_show,
             "clear": cmd_clear, "render": lambda a: print(f"Inbox.lua: {render_inbox()} goal(s)"),
             "check": cmd_check, "setup": cmd_setup, "install": cmd_setup, "loot": cmd_loot, "chat": cmd_chat,
             "combat": cmd_combat, "verdict": cmd_verdict, "brief": cmd_brief, "guild": cmd_guild, "talents": cmd_talents, "vendors": cmd_vendors, "flips": cmd_flips, "ah": cmd_ah, "trainers": cmd_trainers, "nodes": cmd_nodes,

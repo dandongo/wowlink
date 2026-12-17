@@ -53,8 +53,16 @@ function WL:PlaceFrame()
 	end
 end
 
-header:SetScript("OnDragStart", function() if not WowLinkDB.ui.locked then f:StartMoving() end end)
-header:SetScript("OnDragStop", function() f:StopMovingOrSizing(); WL:SavePos() end)
+header:SetScript("OnDragStart", function()
+	if not WowLinkDB.ui.locked then
+		if WL.HideTargetButtons then WL:HideTargetButtons() end -- LOCAL PATCH (target buttons)
+		f:StartMoving()
+	end
+end)
+header:SetScript("OnDragStop", function()
+	f:StopMovingOrSizing(); WL:SavePos()
+	if WL.LayoutTargetButtons then WL:LayoutTargetButtons() end -- LOCAL PATCH (target buttons)
+end)
 header:SetScript("OnClick", function()
 	WowLinkDB.ui.collapsed = not WowLinkDB.ui.collapsed
 	WL:Render()
@@ -117,9 +125,10 @@ local copyLink = FootLink("copy", "Copy for your AI",
 	"Copies a report of your progress to paste into ChatGPT, Claude or any AI chat.", function() WL:OpenExport() end)
 copyLink:SetPoint("RIGHT", pasteLink, "LEFT", -2, 0)
 -- Mode switch, shown when there's more than one goal (e.g. quest / craft)
-local modeLink = FootLink("quest", "Switch goal",
-	"Click to show your other goal. Auto mode (/wl automode) switches for you: combat shows the quest goal; resting (inn or city) or opening a crafting profession shows the craft goal.",
-	function() WL:CycleSlot() end)
+local modeLink = FootLink("quest", "Switch goal / sheet",
+	"Click: next goal or sheet. Right-click: list your sheets. Auto mode (/wl automode) switches for you: arriving at a hub opens its sheet; combat shows the quest sheet; resting (inn or city) or opening a crafting profession shows the craft goal.",
+	function(_, button) if button == "RightButton" then WL:ListSheets() else WL:CycleSlot() end end)
+modeLink:RegisterForClicks("LeftButtonUp", "RightButtonUp")
 modeLink:SetPoint("LEFT", footer, "LEFT", 0, 0)
 local modeText = modeLink.fs
 
@@ -136,6 +145,7 @@ local function DescribeCheck(c)
 	if c.skill then parts[#parts + 1] = ("%s %d"):format(c.skill, c.rank or 1) end
 	if c.zone then parts[#parts + 1] = "be in " .. tostring(c.zone) end
 	if c.flight then parts[#parts + 1] = "learn the " .. c.flight .. " flight path" end
+	if c.sheet then parts[#parts + 1] = "finish sheet " .. (type(c.sheet) == "table" and table.concat(c.sheet, " + ") or tostring(c.sheet)) end
 	return table.concat(parts, ", ")
 end
 
@@ -151,15 +161,32 @@ local function RowEnter(self)
 			wp.label and (" - " .. wp.label) or ""), 0.4, 0.8, 1, true)
 	end
 	if s.check then GameTooltip:AddLine("Ticks itself when you " .. DescribeCheck(s.check) .. ".", 0.5, 0.9, 0.5, true) end
+	-- LOCAL PATCH (target buttons): steps with a target are clicked through a secure overlay button
+	local tname = WL.TargetName and WL.TargetName(s)
+	if tname then
+		if self.target and self.target ~= tname then
+			GameTooltip:AddLine("Clicks still target " .. self.target .. " (old goal) until combat ends.", 1, 0.5, 0.3, true)
+		elseif not self.target then
+			GameTooltip:AddLine("Target: " .. tname .. " (click-to-target turns on after combat)", 1, 0.82, 0, true)
+		else
+			GameTooltip:AddLine("Target: " .. tname, 1, 0.82, 0, true)
+		end
+	end
+	if type(s.sheet) == "string" then GameTooltip:AddLine("Click: open sheet " .. s.sheet .. "    Shift-click: tick", 1, 0.82, 0, true) end
 	GameTooltip:AddLine(" ")
-	GameTooltip:AddLine("Click: tick / untick" .. (wp and "    Right-click: waypoint" or ""), 0.5, 0.5, 0.5)
+	if self.target then
+		GameTooltip:AddLine("Click: tick / untick" .. (wp and "    Right-click: waypoint" or ""), 0.5, 0.5, 0.5)
+		GameTooltip:AddLine("Middle-click: target " .. self.target, 0.5, 0.5, 0.5, true)
+	else
+		GameTooltip:AddLine("Click: tick / untick" .. (wp and "    Right-click: waypoint" or ""), 0.5, 0.5, 0.5)
+	end
 	GameTooltip:Show()
 end
 
 local function RowClick(self, button)
 	local s = WL.goal and WL.goal.steps[self.index]
 	if not s then return end
-	if button == "RightButton" then WL:SetWaypoint(s) else WL:ToggleStep(self.index) end
+	if button == "RightButton" then WL:SetWaypoint(s) else WL:StepClick(self.index) end
 end
 
 local function GetRow(i)
@@ -183,6 +210,85 @@ local function GetRow(i)
 	return r
 end
 
+-- LOCAL PATCH (target buttons, 2026-12-14; not upstream, re-apply after a WowLink update).
+-- A step may carry "target": "NPC or mob name". Its row gets a secure overlay button (the same kind
+-- of button as an action-bar macro, so it's allowed): middle-click runs "/targetexact <name>";
+-- left-click still ticks (owner, 12-14: left-click targeting stole the tick), right-click sets the waypoint. Secure buttons can't be moved, shown, hidden or
+-- changed in combat, so they're laid out only out of combat and catch up on PLAYER_REGEN_ENABLED.
+-- They're parented to UIParent (not to the tracker) so the tracker itself stays free to redraw in combat.
+local tbuttons = {}
+local tPending = false
+
+function WL.TargetName(s)
+	if type(s) ~= "table" or type(s.target) ~= "string" then return nil end
+	local t = s.target:gsub("[%c|]", " "):gsub("%s+", " "):match("^%s*(.-)%s*$")
+	if t == "" then return nil end
+	return t:sub(1, 60)
+end
+
+local function TargetPostClick(self, button, down)
+	if down then return end -- buttons are registered for up and down; act once
+	local s = WL.goal and WL.goal.steps[self.index]
+	if not s then return end
+	if button == "RightButton" then
+		WL:SetWaypoint(s)
+	elseif button == "LeftButton" then
+		WL:StepClick(self.index)
+	end
+end
+
+local function GetTargetButton(i)
+	local b = tbuttons[i]
+	if b then return b end
+	b = CreateFrame("Button", "WowLinkTargetButton" .. i, UIParent, "SecureActionButtonTemplate")
+	b:RegisterForClicks("AnyUp", "AnyDown")
+	b:SetFrameStrata(f:GetFrameStrata() or "LOW")
+	-- only middle-click (any modifier) runs the macro; left and right clicks have no secure action
+	b:SetAttribute("*type3", "macro")
+	b:SetScript("OnEnter", RowEnter)
+	b:SetScript("OnLeave", GameTooltip_Hide)
+	b:SetScript("PostClick", TargetPostClick)
+	b:Hide()
+	tbuttons[i] = b
+	return b
+end
+
+function WL:HideTargetButtons()
+	if InCombatLockdown() then tPending = true; return end
+	for _, b in pairs(tbuttons) do b:Hide() end
+end
+
+function WL:LayoutTargetButtons()
+	if InCombatLockdown() then tPending = true; return end
+	tPending = false
+	local g = self.goal
+	local n = math.max(#rows, g and g.steps and #g.steps or 0)
+	local ps = UIParent:GetEffectiveScale() or 1
+	for i = 1, n do
+		local s, r = g and g.steps and g.steps[i], rows[i]
+		local name = s and WL.TargetName(s)
+		local left, top = r and r:GetLeft(), r and r:GetTop()
+		if name and r and f:IsShown() and r:IsShown() and left and top then
+			local b = GetTargetButton(i)
+			local k = (r:GetEffectiveScale() or ps) / ps
+			b.index, b.target = i, name
+			b:SetAttribute("macrotext", "/targetexact " .. name)
+			b:ClearAllPoints()
+			b:SetPoint("TOPLEFT", UIParent, "BOTTOMLEFT", left * k, top * k)
+			b:SetSize((r:GetWidth() or TEXT_W) * k, (r:GetHeight() or 12) * k)
+			b:SetFrameLevel((f:GetFrameLevel() or 1) + 10)
+			b:Show()
+		elseif tbuttons[i] then
+			tbuttons[i]:Hide()
+		end
+	end
+	for i, b in pairs(tbuttons) do if i > n then b:Hide() end end
+end
+
+local tev = CreateFrame("Frame")
+tev:RegisterEvent("PLAYER_REGEN_ENABLED")
+tev:SetScript("OnEvent", function() if tPending then WL:LayoutTargetButtons() end end)
+
 local CHECK = "|TInterface\\RaidFrame\\ReadyCheck-Ready:12:12|t"
 
 local function Ago(t)
@@ -202,7 +308,7 @@ end
 
 function WL:Render()
 	local ui = WowLinkDB.ui
-	if ui.hidden or not self.char then f:Hide(); return end
+	if ui.hidden or not self.char then f:Hide(); self:LayoutTargetButtons(); return end
 	f:Show()
 	for _, r in ipairs(rows) do r:Hide() end
 	summary:Hide(); tips:Hide(); footer:Hide()
@@ -274,7 +380,8 @@ function WL:Render()
 			modeLink:SetWidth(modeText:GetStringWidth() + 4)
 			modeLink:Show()
 			footText:SetPoint("LEFT", modeLink, "RIGHT", 2, 0)
-			footText:SetText(g and ("#" .. tostring(g.id) .. ", " .. Ago(g.updated)) or "")
+			footText:SetText(g and ("#" .. tostring(g.id) .. ", " .. Ago(g.updated)
+				.. (type(g.next) == "string" and ("  |cff4fc3f7next: " .. g.next .. "|r") or "")) or "") -- LOCAL PATCH (hub sheets)
 		else
 			modeLink:Hide()
 			footText:SetPoint("LEFT", 0, 0)
@@ -284,4 +391,5 @@ function WL:Render()
 		place(footer, 16)
 	end
 	f:SetHeight(-y + 4)
+	self:LayoutTargetButtons() -- LOCAL PATCH (target buttons)
 end

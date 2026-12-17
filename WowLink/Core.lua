@@ -135,6 +135,86 @@ local function ItemDetail(link)
 end
 WL.ItemDetail = ItemDetail
 
+-- LOCAL PATCH (wowhelper upgrade scoring, 2026-12-13): account-wide item cache for the coach's
+-- scripts. Quest-log reward items and ids the agent queues (WowLink_Lookups in Inbox.lua) are read
+-- with ItemDetail into WowLinkDB.itemCache. Reads item info only.
+local function CacheItem(link)
+	if not (link and WowLinkDB) then return nil end
+	local ok, d = pcall(ItemDetail, link)
+	if not ok or type(d) ~= "table" or not d.id or not d.ilvl then return nil end
+	d.t = time()
+	WowLinkDB.itemCache = WowLinkDB.itemCache or {}
+	WowLinkDB.itemCache[d.id] = d
+	return d.id
+end
+WL.CacheItem = CacheItem
+
+local function ReadQuestRewards()
+	if not (GetNumQuestLogChoices and GetQuestLogItemLink) then return nil end
+	local out = {}
+	local entries = {}
+	if C_QuestLog and C_QuestLog.GetInfo and C_QuestLog.GetNumQuestLogEntries then
+		for i = 1, C_QuestLog.GetNumQuestLogEntries() do
+			local info = C_QuestLog.GetInfo(i)
+			if info and not info.isHeader and info.questID then entries[#entries + 1] = { i, info.questID } end
+		end
+	elseif GetNumQuestLogEntries and GetQuestLogTitle then
+		for i = 1, (GetNumQuestLogEntries()) do
+			local title, _, _, isHeader, _, _, _, questID = GetQuestLogTitle(i)
+			if title and not isHeader and questID then entries[#entries + 1] = { i, questID } end
+		end
+	end
+	local prev = GetQuestLogSelection and GetQuestLogSelection()
+	for _, e in ipairs(entries) do
+		local i, qid = e[1], e[2]
+		if SelectQuestLogEntry then pcall(SelectQuestLogEntry, i) end
+		if C_QuestLog and C_QuestLog.SetSelectedQuest then pcall(C_QuestLog.SetSelectedQuest, qid) end
+		local r = { choices = {}, rewards = {} }
+		for kind, fn in pairs({ choice = { GetNumQuestLogChoices, r.choices }, reward = { GetNumQuestLogRewards, r.rewards } }) do
+			local okN, n = pcall(fn[1], qid)
+			for j = 1, (okN and tonumber(n) or 0) do
+				local okL, link = pcall(GetQuestLogItemLink, kind, j, qid)
+				local id = okL and link and CacheItem(link)
+				if not id and okL and link then id = tonumber(link:match("item:(%d+)")) end
+				if id then fn[2][#fn[2] + 1] = id end
+			end
+		end
+		if #r.choices > 0 or #r.rewards > 0 then out[qid] = r end
+	end
+	if prev and SelectQuestLogEntry then pcall(SelectQuestLogEntry, prev) end
+	return out
+end
+
+-- Ids the agent asked about (WowLink_Lookups in Inbox.lua): ask the client for each item, then read
+-- them a few seconds later; results are saved on the next /reload or logout.
+function WL:ResolveLookups()
+	local ids = _G.WowLink_Lookups
+	if type(ids) ~= "table" or not WowLinkDB then return end
+	WowLinkDB.itemCache = WowLinkDB.itemCache or {}
+	local todo = {}
+	for _, id in ipairs(ids) do
+		id = tonumber(id)
+		if id and not WowLinkDB.itemCache[id] then
+			todo[#todo + 1] = id
+			if C_Item and C_Item.RequestLoadItemDataByID then pcall(C_Item.RequestLoadItemDataByID, id) end
+			pcall(ItemInfo, id)
+		end
+	end
+	if #todo == 0 then return end
+	local function read(final)
+		local missing = 0
+		for _, id in ipairs(todo) do
+			if not WowLinkDB.itemCache[id] then
+				local ok, _, link = pcall(ItemInfo, id)
+				if not (ok and link and CacheItem(link)) then missing = missing + 1 end
+			end
+		end
+		if final and missing > 0 then WowLinkDB.lookupMisses = missing end
+	end
+	C_Timer.After(3, function() read(false) end)
+	C_Timer.After(12, function() read(true) end)
+end
+
 local function MapInfo(mapID)
 	if mapID and C_Map and C_Map.GetMapInfo then return C_Map.GetMapInfo(mapID) end
 end
@@ -1142,10 +1222,331 @@ end
 -- Snapshot (written to SavedVariables on /reload and logout)
 ------------------------------------------------------------------------
 
-function WL:Snapshot()
+-- Hearthstone (item 6948) cooldown left in seconds at snapshot time: 0 = ready,
+-- -1 = no Hearthstone in bags, nil = API missing. Cooldown start is GetTime()-based.
+function WL.HearthCooldown()
+	local count = (C_Item and C_Item.GetItemCount and C_Item.GetItemCount(6948)) or (GetItemCount and GetItemCount(6948)) or 0
+	if count == 0 then return -1 end
+	local cd = (C_Container and C_Container.GetItemCooldown) or GetItemCooldown
+	if not cd or not GetTime then return nil end
+	local ok, start, duration = pcall(cd, 6948)
+	if not ok or not start then return nil end
+	if start == 0 or (duration or 0) <= 1.5 then return 0 end
+	return math.max(0, math.floor(start + duration - GetTime() + 0.5))
+end
+
+function WL.Durability()
+	if not GetInventoryItemDurability then return nil end
+	local names = { [1]="Head", [3]="Shoulder", [5]="Chest", [6]="Waist", [7]="Legs", [8]="Feet", [9]="Wrist", [10]="Hands", [16]="MainHand", [17]="OffHand", [18]="Ranged" }
+	local curSum, maxSum, minPct, worst = 0, 0, nil, nil
+	for slot, name in pairs(names) do
+		local ok, cur, mx = pcall(GetInventoryItemDurability, slot)
+		if ok and cur and mx and mx > 0 then
+			curSum, maxSum = curSum + cur, maxSum + mx
+			local pct = math.floor(cur / mx * 100 + 0.5)
+			if not minPct or pct < minPct then minPct, worst = pct, name end
+		end
+	end
+	if maxSum == 0 then return nil end
+	return { min = minPct, avg = math.floor(curSum / maxSum * 100 + 0.5), worst = worst }
+end
+
+-- Local patch (wowhelper rule 5r): player buffs at snapshot time. secsLeft = seconds left then
+-- (nil = no duration). Uses C_UnitAuras when present, else the classic UnitAura API.
+function WL.Buffs()
+	local out = {}
+	local now = GetTime and GetTime() or 0
+	for i = 1, 40 do
+		local name, count, dur, exp, sid
+		if C_UnitAuras and C_UnitAuras.GetAuraDataByIndex then
+			local ok, a = pcall(C_UnitAuras.GetAuraDataByIndex, "player", i, "HELPFUL")
+			if not ok or not a then break end
+			name, count, dur, exp, sid = a.name, a.applications, a.duration, a.expirationTime, a.spellId
+		elseif UnitAura then
+			local ok, n, _, c, _, d, e, _, _, _, id = pcall(UnitAura, "player", i, "HELPFUL")
+			if not ok or not n then break end
+			name, count, dur, exp, sid = n, c, d, e, id
+		else
+			break
+		end
+		local b = { name = name, stacks = (count and count > 0) and count or nil, spellId = sid }
+		if exp and exp > 0 then
+			b.secsLeft = math.max(0, math.floor(exp - now + 0.5))
+			b.duration = dur and math.floor(dur + 0.5) or nil
+		end
+		table.insert(out, b)
+	end
+	return out
+end
+
+-- Local patch: cooldown left (secs) for any item id, same convention as HearthCooldown
+-- (0 ready, -1 not in bags, nil API missing). Used for the Cozy Sleeping Bag (211527).
+function WL.ItemCooldown(id)
+	local count = (C_Item and C_Item.GetItemCount and C_Item.GetItemCount(id)) or (GetItemCount and GetItemCount(id)) or 0
+	if count == 0 then return -1 end
+	local cd = (C_Container and C_Container.GetItemCooldown) or GetItemCooldown
+	if not cd or not GetTime then return nil end
+	local ok, start, duration = pcall(cd, id)
+	if not ok or not start then return nil end
+	if start == 0 or (duration or 0) <= 1.5 then return 0 end
+	return math.max(0, math.floor(start + duration - GetTime() + 0.5))
+end
+
+-- Local patch (wowhelper `wh.py legacy`, 2026-12-14): Legacy points + challenge progress.
+-- Probes defensively: C_LegacySystem (points, reward track) and achievement categories that look
+-- like Legacy challenges (name contains "Legacy", or id 684 seen in Blizzard_LegacyChallengeTracker
+-- saves), with every achievement's completion and criteria. Also lists any C_Legacy* API names.
+function WL.Legacy()
+	local out = { api = {}, categories = {} }
+	out.globals = {}
+	for k, v in pairs(_G) do
+		if type(k) == "string" and (k:lower():find("legacy") or k:lower():find("challenge")) then
+			if type(v) == "table" and k:find("^C_") then
+				local names = {}
+				for f in pairs(v) do table.insert(names, tostring(f)) end
+				table.sort(names)
+				out.api[k] = table.concat(names, ",")
+			elseif type(v) == "function" or (type(v) == "table" and #out.globals < 200) then
+				table.insert(out.globals, k .. ":" .. type(v))
+			end
+		end
+	end
+	table.sort(out.globals)
+	if GetAchievementInfo then
+		local ok, aid, aname, _, done = pcall(GetAchievementInfo, 15594)
+		out.probe15594 = ok and { id = aid, name = aname, done = done } or "error"
+	end
+	if GetCategoryList and GetCategoryInfo then
+		local okL, ids = pcall(GetCategoryList)
+		out.allCategories = {}
+		for _, id in ipairs(okL and ids or {}) do
+			local ok, n, parent = pcall(GetCategoryInfo, id)
+			table.insert(out.allCategories, tostring(id) .. ":" .. tostring(ok and n) .. ":" .. tostring(ok and parent))
+		end
+	end
+	local L = C_LegacySystem
+	if L then
+		if L.GetCurrentLegacyPoints then local ok, v = pcall(L.GetCurrentLegacyPoints); if ok then out.points = v end end
+		if L.GetLegacyRewardTrackData then local ok, v = pcall(L.GetLegacyRewardTrackData); if ok then out.track = v end end
+		if L.GetLegacyRewardTrackLevels then local ok, v = pcall(L.GetLegacyRewardTrackLevels); if ok then out.trackLevels = v end end
+	end
+	if not (GetCategoryList and GetCategoryInfo and GetCategoryNumAchievements and GetAchievementInfo) then
+		out.noAchievementAPI = true
+		return out
+	end
+	local cats, seen = {}, {}
+	local okList, list = pcall(GetCategoryList)
+	local all = okList and list or {}
+	local isLegacy = {}
+	local function nameOf(id) local ok, n, parent = pcall(GetCategoryInfo, id); if ok then return n, parent end end
+	-- Forever files Legacy challenges as achievement categories (seen 12-14): top-level Classes,
+	-- Tradeskills, Dungeons, Raids, Player vs. Player, Adventure, each with subcategories.
+	local tops = { ["classes"] = true, ["tradeskills"] = true, ["dungeons"] = true, ["raids"] = true,
+		["player vs. player"] = true, ["adventure"] = true }
+	for _, id in ipairs(all) do
+		local n, parent = nameOf(id)
+		if n and ((parent == -1 and tops[n:lower()]) or n:lower():find("legacy")) then isLegacy[id] = true end
+	end
+	for _, id in ipairs(all) do
+		local _, parent = nameOf(id)
+		if parent and isLegacy[parent] then isLegacy[id] = true end
+	end
+	if not okList or #all == 0 then isLegacy[684] = true end
+	for id in pairs(isLegacy) do
+		if not seen[id] then
+			seen[id] = true
+			local name, parent = nameOf(id)
+			local c = { id = id, name = name, parent = parent, items = {} }
+			local okN, num = pcall(GetCategoryNumAchievements, id, true)
+			for i = 1, (okN and num or 0) do
+				local ok, aid, aname, pts, done, _, _, _, desc = pcall(GetAchievementInfo, id, i)
+				if ok and aid then
+					local a = { id = aid, name = aname, points = pts, done = done and true or false, desc = desc, crit = {} }
+					local okC, nc = pcall(GetAchievementNumCriteria, aid)
+					for j = 1, (okC and nc or 0) do
+						local okI, cs, _, cdone, qty, req = pcall(GetAchievementCriteriaInfo, aid, j)
+						if okI and cs then table.insert(a.crit, { name = cs, done = cdone and true or false, qty = qty, req = req }) end
+					end
+					table.insert(c.items, a)
+				end
+			end
+			table.insert(cats, c)
+		end
+	end
+	out.categories = cats
+	return out
+end
+
+------------------------------------------------------------------------
+-- Raw dump (local patch, owner 12-15): whole API results per category so new helper layers can be built by
+-- re-ingesting archived saves instead of patching WowLink and reloading every character. Every call is
+-- pcall'd and capped; nil returns become false so positions survive SavedVariables. Budget ~10-30 KB/char.
+local function Pack(...)
+	local n, t = select("#", ...), {}
+	for i = 1, n do local v = select(i, ...); if v == nil then v = false end; if type(v) ~= "table" and type(v) ~= "function" and type(v) ~= "userdata" then t[i] = v else t[i] = false end end
+	return t
+end
+local function TryDone(ok, ...) if not ok then return nil end; return Pack(...) end
+local function Try(fn, ...) if type(fn) ~= "function" then return nil end; return TryDone(pcall(fn, ...)) end
+local function Count(fn, ...) local r = Try(fn, ...); return r and tonumber(r[1]) or 0 end
+
+local function ReadRaw()
+	local raw = { v = 1, t = time() }
+	-- raid/dungeon lockouts: GetSavedInstanceInfo(i) all returns + absolute expiry
+	if RequestRaidInfo then pcall(RequestRaidInfo) end
+	raw.saved = {}
+	for i = 1, math.min(Count(GetNumSavedInstances), 60) do
+		local r = Try(GetSavedInstanceInfo, i)
+		if r then r.expires = (tonumber(r[3]) or 0) > 0 and (time() + r[3]) or false; raw.saved[#raw.saved + 1] = r end
+	end
+	-- reputations: GetFactionInfo(i) all returns (headers expanded, then collapsed back as they were)
+	raw.reps = {}
+	if GetNumFactions and GetFactionInfo then
+		local reCollapse, guard = {}, 0
+		local i = 1
+		while i <= GetNumFactions() and guard < 400 do
+			guard = guard + 1
+			local r = Try(GetFactionInfo, i)
+			if r and r[9] and r[10] and ExpandFactionHeader then -- isHeader and isCollapsed
+				reCollapse[#reCollapse + 1] = r[1]; pcall(ExpandFactionHeader, i)
+			end
+			i = i + 1
+		end
+		for j = 1, math.min(GetNumFactions(), 300) do raw.reps[#raw.reps + 1] = Try(GetFactionInfo, j) end
+		if CollapseFactionHeader and #reCollapse > 0 then
+			local want = {}; for _, n in ipairs(reCollapse) do want[n] = true end
+			for j = GetNumFactions(), 1, -1 do local r = Try(GetFactionInfo, j); if r and r[9] and want[r[1]] then pcall(CollapseFactionHeader, j) end end
+		end
+	end
+	local CR = C_Reputation
+	if #raw.reps == 0 and CR and CR.GetNumFactions and CR.GetFactionDataByIndex then -- Forever: modern API
+		for j = 1, math.min(Count(CR.GetNumFactions), 300) do
+			local ok, f = pcall(CR.GetFactionDataByIndex, j)
+			if ok and type(f) == "table" then
+				raw.reps[#raw.reps + 1] = { f.name or false, f.factionID or false, f.reaction or false,
+					f.currentStanding or false, f.currentReactionThreshold or false, f.nextReactionThreshold or false,
+					f.isHeader or false, f.isCollapsed or false, api = "C_Reputation" }
+			end
+		end
+	end
+	-- PvP: rank, honor, lifetime/this week/last week stats
+	raw.pvp = {
+		rank = Try(UnitPVPRank, "player"), rankInfo = UnitPVPRank and Try(GetPVPRankInfo, (UnitPVPRank("player"))),
+		progress = Try(GetPVPRankProgress), lifetime = Try(GetPVPLifetimeStats), thisWeek = Try(GetPVPThisWeekStats),
+		lastWeek = Try(GetPVPLastWeekStats), yesterday = Try(GetPVPYesterdayStats), session = Try(GetPVPSessionStats),
+		honor = Try(GetHonorCurrency), arena = Try(GetArenaCurrency),
+	}
+	-- currencies (Forever tokens, honor, marks): list API if present
+	raw.currencies = {}
+	local CI = C_CurrencyInfo
+	if CI and CI.GetCurrencyListSize and CI.GetCurrencyListInfo then
+		for i = 1, math.min(Count(CI.GetCurrencyListSize), 200) do
+			local ok, info = pcall(CI.GetCurrencyListInfo, i)
+			if ok and type(info) == "table" then
+				raw.currencies[#raw.currencies + 1] = { name = info.name, n = info.quantity, max = info.maxQuantity,
+					header = info.isHeader or false, week = info.quantityEarnedThisWeek, weekMax = info.maxWeeklyQuantity,
+					id = info.currencyID or false }
+			end
+		end
+	elseif GetCurrencyListSize and GetCurrencyListInfo then
+		for i = 1, math.min(Count(GetCurrencyListSize), 200) do raw.currencies[#raw.currencies + 1] = Try(GetCurrencyListInfo, i) end
+	end
+	-- keyring (keys live there, not in bags): -2 on classic clients
+	local kr = KEYRING_CONTAINER or (Enum and Enum.BagIndex and Enum.BagIndex.Keyring) or -2
+	local okK, keys = pcall(ReadContainers, { kr })
+	raw.keyring = okK and keys or nil
+	-- spellbook (ids + names, incl. mounts/companions learned as spells)
+	raw.spells = {}
+	local SB = C_SpellBook
+	if GetNumSpellTabs and GetSpellTabInfo and GetSpellBookItemName then
+		for tab = 1, math.min(Count(GetNumSpellTabs), 12) do
+			local r = Try(GetSpellTabInfo, tab)
+			if r then
+				local list = {}
+				local off, n = tonumber(r[3]) or 0, tonumber(r[4]) or 0
+				for k = off + 1, off + math.min(n, 300) do
+					local nm = Try(GetSpellBookItemName, k, BOOKTYPE_SPELL or "spell")
+					local info = GetSpellBookItemInfo and Try(GetSpellBookItemInfo, k, BOOKTYPE_SPELL or "spell")
+					list[#list + 1] = { nm and nm[1] or false, nm and nm[2] or false, info and info[2] or false }
+				end
+				raw.spells[#raw.spells + 1] = { tab = r[1], list = list }
+			end
+		end
+	end
+	if #raw.spells == 0 and SB and SB.GetNumSpellBookSkillLines and SB.GetSpellBookSkillLineInfo and SB.GetSpellBookItemInfo then
+		local bank = (Enum and Enum.SpellBookSpellBank and Enum.SpellBookSpellBank.Player) or 0
+		for tab = 1, math.min(Count(SB.GetNumSpellBookSkillLines), 12) do
+			local ok, li = pcall(SB.GetSpellBookSkillLineInfo, tab)
+			if ok and type(li) == "table" then
+				local list = {}
+				local off, n = tonumber(li.itemIndexOffset) or 0, tonumber(li.numSpellBookItems) or 0
+				for k = off + 1, off + math.min(n, 300) do
+					local ok2, it = pcall(SB.GetSpellBookItemInfo, k, bank)
+					if ok2 and type(it) == "table" then list[#list + 1] = { it.name or false, it.subName or false, it.spellID or it.actionID or false } end
+				end
+				raw.spells[#raw.spells + 1] = { tab = li.name, list = list, api = "C_SpellBook" }
+			end
+		end
+	end
+	-- companions / mounts / pets / toys / titles where the client has them
+	raw.companions = {}
+	for _, kind in ipairs({ "MOUNT", "CRITTER" }) do
+		local n = Count(GetNumCompanions, kind)
+		local l = {}
+		for i = 1, math.min(n, 300) do l[#l + 1] = Try(GetCompanionInfo, kind, i) end
+		raw.companions[kind] = l
+	end
+	if C_MountJournal and C_MountJournal.GetMountIDs and C_MountJournal.GetMountInfoByID then
+		local ok, ids = pcall(C_MountJournal.GetMountIDs)
+		raw.mounts = {}
+		for _, id in ipairs(ok and ids or {}) do
+			local r = Try(C_MountJournal.GetMountInfoByID, id)
+			if r and r[11] then raw.mounts[#raw.mounts + 1] = { id, r[1], r[2] } end -- collected only
+		end
+	end
+	if C_ToyBox and C_ToyBox.GetNumToys and C_ToyBox.GetToyFromIndex and PlayerHasToy then
+		raw.toys = {}
+		for i = 1, math.min(Count(C_ToyBox.GetNumToys), 1000) do
+			local r = Try(C_ToyBox.GetToyFromIndex, i)
+			if r and r[1] and PlayerHasToy(r[1]) then raw.toys[#raw.toys + 1] = r[1] end
+		end
+	end
+	if GetNumTitles and IsTitleKnown then
+		raw.titles = {}
+		for i = 1, math.min(Count(GetNumTitles), 400) do
+			local ok, k = pcall(IsTitleKnown, i)
+			if ok and k then local nm = Try(GetTitleName, i); raw.titles[#raw.titles + 1] = { i, nm and nm[1] or false } end
+		end
+	end
+	-- achievements (Forever legacy challenges may surface here): completed ids per category
+	if GetCategoryList and GetCategoryNumAchievements and GetAchievementInfo then
+		raw.achievements = {}
+		local okL, cats = pcall(GetCategoryList)
+		for _, cat in ipairs(okL and cats or {}) do
+			for i = 1, math.min(Count(GetCategoryNumAchievements, cat, true), 300) do
+				local r = Try(GetAchievementInfo, cat, i)
+				if r and r[1] then raw.achievements[#raw.achievements + 1] = { r[1], r[2], r[4] and true or false, r[3] } end
+			end
+		end
+	end
+	-- resets and cooldowns
+	raw.resets = { daily = Try(GetQuestResetTime), weekly = C_DateAndTime and Try(C_DateAndTime.GetSecondsUntilWeeklyReset),
+		serverTime = Try(GetServerTime) }
+	raw.cooldowns = {}
+	for _, sid in ipairs({ 18560, 17187, 17559, 17560, 17561, 17562, 17563, 17564, 17565, 17566, 11479, 11480, 25146, 3275 }) do
+		local r = Try(GetSpellCooldown, sid)
+		if r and (tonumber(r[2]) or 0) > 0 then raw.cooldowns[tostring(sid)] = { start = r[1], dur = r[2], at = GetTime and GetTime() or false } end
+	end
+	-- played time is in DataStore_Characters; guild in WL:SaveGuild
+	return raw
+end
+WL.ReadRaw = ReadRaw
+
+function WL:Snapshot(src)
 	if not self.char then return end
 	local s = {}
 	s.t = time()
+	s.src = src or "sync" -- local patch (12-17, auto-snapshot): sync, logout, quit, camp, refresh
 	s.name = UnitName("player")
 	s.realm = GetRealmName()
 	s.level = UnitLevel("player")
@@ -1157,6 +1558,12 @@ function WL:Snapshot()
 	s.money = GetMoney()
 	s.zone, s.subzone = GetZoneText(), GetSubZoneText()
 	s.hearth = GetBindLocation and GetBindLocation() or nil
+	s.hearthCD = WL.HearthCooldown()
+	s.durability = WL.Durability()
+	local function safe0(fn, ...) local ok, v = pcall(fn, ...); if ok then return v end; return nil end
+	s.buffs = safe0(WL.Buffs)
+	s.bagCD = safe0(WL.ItemCooldown, 211527)
+	s.legacy = safe0(WL.Legacy)
 	if UnitCharacterPoints then s.talentPoints = UnitCharacterPoints("player") end
 	local mapID, x, y = PlayerMap()
 	if mapID then
@@ -1180,17 +1587,22 @@ function WL:Snapshot()
 	end
 	if not hasWeapons then s.skillAPI = safe(WL.ProbeSkillAPI) end
 	s.equipment = safe(ReadEquipment)
+	s.questRewards = safe(ReadQuestRewards)
 	s.talents = safe(ReadTalents) or safe(ReadTalentsTraits)
 	if not s.talents then s.talentAPI = safe(ProbeTalentAPI) end
 	pcall(self.SaveGuild, self)
 	s.bags = safe(ReadBags)
 	pcall(self.RefreshPrices, self)
 	s.completedQuests = safe(ReadCompleted)
+	s.raw = safe(ReadRaw) -- local patch: broad raw dump (see ReadRaw)
 	-- On some logouts (disconnects, quitting mid-load) the client answers with
 	-- blanks: no gear, 0 XP to level, 0 money. Keep the last good snapshot then.
 	local old = self.char.snapshot
 	local empty = (not s.equipment or next(s.equipment) == nil) and (s.xpMax or 0) == 0
-	if empty and old and old.equipment and next(old.equipment) ~= nil then return end
+	if empty and old and old.equipment and next(old.equipment) ~= nil then
+		self.char.snapshotSkipped = { t = s.t, src = s.src } -- local patch: shows when a blank read was dropped
+		return
+	end
 	self.char.snapshot = s
 end
 
@@ -1309,24 +1721,117 @@ function WL:Slots()
 		end
 	end
 	local pasted = self.char and self.char.pasted
+	-- LOCAL PATCH (hub sheets): a route sheet from wl.py replaces the whole set; older pastes (except craft) are stale
+	local cut = out.route and out.route.updated or 0
 	if type(pasted) == "table" then
 		for k, g in pairs(pasted) do
-			if IsGoal(g) and (not out[k] or (g.updated or 0) >= (out[k].updated or 0)) then out[k] = g end
+			if IsGoal(g) and (k == "craft" or (g.updated or 0) > cut)
+				and (not out[k] or (g.updated or 0) >= (out[k].updated or 0)) then out[k] = g end
 		end
 	end
 	return out
 end
 
-local SLOT_ORDER = { quest = 1, craft = 2 }
+local SLOT_ORDER = { quest = 1, craft = 1000 }
+-- LOCAL PATCH (hub sheets, owner 12-16): tools/wl.py writes the play order (route, its hub sheets in order, ...)
+-- as entry.order; sheets not in it sort after, craft last.
 function WL:SlotNames(slots)
-	local names = {}
+	local names, rank = {}, {}
+	local e = self:MyEntry(_G.WowLink_Inbox)
+	if type(e) == "table" and type(e.order) == "table" then
+		for i, n in ipairs(e.order) do if type(n) == "string" and rank[n] == nil then rank[n] = 1 + i end end
+	end
 	for k in pairs(slots or self:Slots()) do names[#names + 1] = k end
 	table.sort(names, function(a, b)
-		local oa, ob = SLOT_ORDER[a] or 99, SLOT_ORDER[b] or 99
+		local oa, ob = SLOT_ORDER[a] or rank[a] or 500, SLOT_ORDER[b] or rank[b] or 500
 		if oa ~= ob then return oa < ob end
 		return a < b
 	end)
 	return names
+end
+
+-- LOCAL PATCH (hub sheets): a sheet is done when its goal ran to the end in game (its state has completed).
+function WL:SheetDone(name, slots)
+	local g = (slots or self:Slots())[name]
+	local st = self.char and self.char.goalStates and self.char.goalStates[name]
+	return g and st and st.id == g.id and st.completed and true or false
+end
+
+local function HereNames()
+	local out = {}
+	for _, n in ipairs({ GetZoneText and GetZoneText() or "", GetSubZoneText and GetSubZoneText() or "",
+		GetMinimapZoneText and GetMinimapZoneText() or "" }) do
+		if n ~= "" then out[n:lower()] = true end
+	end
+	return out
+end
+
+-- Open sheets whose "at" names the place he's standing in, in play order.
+function WL:HubSheetsHere()
+	local slots = self:Slots()
+	local here, out = HereNames(), {}
+	for _, n in ipairs(self:SlotNames(slots)) do
+		local g = slots[n]
+		if type(g.at) == "table" and not self:SheetDone(n, slots) then
+			for _, a in ipairs(g.at) do
+				if type(a) == "string" and here[a:lower()] then out[#out + 1] = n; break end
+			end
+		end
+	end
+	return out
+end
+
+-- Arriving at a hub (walking in, or landing from a flight) opens its first open sheet. Only when the set of
+-- hub sheets here changes (stored per character, so a /reload doesn't undo a manual pick), never mid-flight.
+function WL:HubCheck(quiet)
+	if WowLinkDB.autoMode == false or not self.char then return end
+	if UnitOnTaxi and UnitOnTaxi("player") then return end
+	local list = self:HubSheetsHere()
+	local key = table.concat(list, ",")
+	if key == (self.char.hubKey or "") then return list end
+	self.char.hubKey = key
+	if #list == 0 then return list end
+	local cur = self:ActiveSlot()
+	for _, n in ipairs(list) do if n == cur then return list end end
+	self:SetSlot(list[1], quiet and "hub" or ("arrived: " .. (self:Slots()[list[1]].hub or GetSubZoneText() or "hub")))
+	return list
+end
+
+-- The sheet combat goes back to: the last non-craft sheet he had on show, else quest, else route, else the first.
+function WL:QuestSheet()
+	local slots = self:Slots()
+	local last = self.char and self.char.lastSheet
+	if last and last ~= "craft" and slots[last] then return last end
+	if slots.quest then return "quest" end
+	if slots.route then return "route" end
+	for _, n in ipairs(self:SlotNames(slots)) do if n ~= "craft" then return n end end
+end
+
+function WL:ListSheets()
+	local slots = self:Slots()
+	local names = self:SlotNames(slots)
+	local cur = self:ActiveSlot()
+	if #names == 0 then Print("No goals yet."); return end
+	Print("Sheets (|cffffd100/wl mode NAME|r to open one):")
+	for _, n in ipairs(names) do
+		local g = slots[n]
+		local st = self.char.goalStates and self.char.goalStates[n]
+		local nd = 0
+		if st and st.id == g.id then for i = 1, #g.steps do if st.done[i] then nd = nd + 1 end end end
+		local prog = self:SheetDone(n, slots) and "|cff40ff40done|r" or (nd .. "/" .. #g.steps)
+		local where = type(g.at) == "table" and g.at[1] and ("  @ " .. g.at[1]) or ""
+		local nx = g.next and ("  -> " .. g.next) or ""
+		Print(("%s|cffffd100%s|r  %s  %s%s%s"):format(n == cur and "> " or "  ", n, prog, tostring(g.title), where, nx))
+	end
+end
+
+-- Clicking a step that links a sheet opens it (shift-click ticks it as usual).
+function WL:StepClick(i)
+	local s = self.goal and self.goal.steps[i]
+	if s and type(s.sheet) == "string" and not (IsShiftKeyDown and IsShiftKeyDown()) then
+		if self:Slots()[s.sheet] then self:SetSlot(s.sheet); return end
+	end
+	self:ToggleStep(i)
 end
 
 -- The slot on show: the player's choice, or the first slot that has a goal.
@@ -1351,6 +1856,7 @@ function WL:SetSlot(name, why)
 	end
 	local cur = self:ActiveSlot()
 	self.char.slot = name
+	if name ~= "craft" then self.char.lastSheet = name end
 	if cur == name then return end
 	self.lastWaypoint = nil
 	self:ClearWaypoint()
@@ -1388,7 +1894,7 @@ end
 -- Combat is only watched while another mode is on show.
 function WL:UpdateAutoWatch()
 	if not self.eventFrame then return end
-	local want = WowLinkDB.autoMode ~= false and self.char and self:ActiveSlot() ~= "quest" and self:Slots().quest ~= nil
+	local want = WowLinkDB.autoMode ~= false and self.char and self:ActiveSlot() == "craft" and self:QuestSheet() ~= nil
 	if want and not self.watchingCombat then
 		pcall(self.eventFrame.RegisterEvent, self.eventFrame, "PLAYER_REGEN_DISABLED")
 	elseif not want and self.watchingCombat then
@@ -1407,6 +1913,12 @@ function WL:CheckMet(c)
 	if c.money and GetMoney() < c.money then return false end
 	if c.skill and SkillRank(c.skill) < (c.rank or 1) then return false end
 	if c.flight and not self:KnowsFlight(c.flight) then return false end
+	if c.sheet then -- LOCAL PATCH (hub sheets): that sheet (or each in a list) is finished
+		local slots = self:Slots()
+		for _, n in ipairs(type(c.sheet) == "table" and c.sheet or { c.sheet }) do
+			if not self:SheetDone(n, slots) then return false end
+		end
+	end
 	if c.zone then
 		if type(c.zone) == "number" then
 			local id, hit = (PlayerMap()), false
@@ -1470,7 +1982,15 @@ function WL:Evaluate()
 	elseif not st.completed then
 		st.completed = time()
 		self:Log("Goal complete: " .. tostring(g.title))
-		Print("|cffffd100Goal complete:|r " .. tostring(g.title) .. ". Tell your AI, then /wl sync for the next one.")
+		-- LOCAL PATCH (hub sheets): a finished sheet hands over to its next sheet (or back to the route)
+		local slots = self:Slots()
+		local nx = g.next or (self.slot ~= "route" and self.slot ~= "craft" and slots.route and "route") or nil
+		if nx and slots[nx] and nx ~= self.slot then
+			Print("|cffffd100Sheet done:|r " .. tostring(g.title) .. (nx == "route" and ". Hub done for now: back to the route." or (". Next: " .. nx)))
+			C_Timer.After(0.5, function() WL:SetSlot(nx, "sheet done") end)
+		else
+			Print("|cffffd100Goal complete:|r " .. tostring(g.title) .. ". Tell your AI, then /wl sync for the next one.")
+		end
 		if PlaySound and SOUNDKIT and SOUNDKIT.UI_QUEST_ROLLING_FORWARD_01 then pcall(PlaySound, SOUNDKIT.UI_QUEST_ROLLING_FORWARD_01) end
 	end
 	-- When the current step changes, point at its waypoint, or take down the old one
@@ -1581,14 +2101,44 @@ WL.eventFrame = ev
 local function Reg(e) pcall(ev.RegisterEvent, ev, e) end
 for _, e in ipairs({ "ADDON_LOADED", "PLAYER_LOGIN", "PLAYER_LOGOUT", "QUEST_LOG_UPDATE", "QUEST_TURNED_IN",
 	"QUEST_ACCEPTED", "PLAYER_LEVEL_UP", "BAG_UPDATE_DELAYED", "PLAYER_MONEY", "ZONE_CHANGED_NEW_AREA",
-	"ZONE_CHANGED", "SKILL_LINES_CHANGED", "PLAYER_DEAD", "CHAT_MSG_LOOT", "BANKFRAME_OPENED",
+	"ZONE_CHANGED", "SKILL_LINES_CHANGED", "PLAYER_DEAD", "CHAT_MSG_LOOT", "ZONE_CHANGED_INDOORS", "PLAYER_CONTROL_GAINED", "BANKFRAME_OPENED",
 	"BANKFRAME_CLOSED", "PLAYERBANKSLOTS_CHANGED", "PLAYERBANKBAGSLOTS_CHANGED", "TAXIMAP_OPENED", "TRADE_SKILL_SHOW", "TRADE_SKILL_UPDATE",
 	"TRADE_SKILL_LIST_UPDATE", "GUILD_ROSTER_UPDATE", "MAIL_SHOW", "MAIL_INBOX_UPDATE", "MAIL_CLOSED",
 	"MERCHANT_SHOW", "MERCHANT_UPDATE", "MERCHANT_CLOSED", "PLAYER_UPDATE_RESTING",
 	"TRAINER_SHOW", "TRAINER_UPDATE", "TRAINER_CLOSED", "CHAT_MSG_SKILL", "UNIT_SPELLCAST_SENT", "UNIT_SPELLCAST_SUCCEEDED",
 	"AUCTION_HOUSE_SHOW", "AUCTION_HOUSE_CLOSED", "REPLICATE_ITEM_LIST_UPDATE", "AUCTION_HOUSE_BROWSE_RESULTS_UPDATED",
 	"AUCTION_HOUSE_BROWSE_RESULTS_ADDED", "COMMODITY_SEARCH_RESULTS_UPDATED", "ITEM_SEARCH_RESULTS_UPDATED",
-	"AUCTION_ITEM_LIST_UPDATE" }) do Reg(e) end
+	"AUCTION_ITEM_LIST_UPDATE", "PLAYER_CAMPING", "PLAYER_QUITING" }) do Reg(e) end
+
+------------------------------------------------------------------------
+-- Local patch (12-17, auto-snapshot): at PLAYER_LOGOUT Forever answers with
+-- blanks (no gear, 0 XP to level), so the logout snapshot was always dropped
+-- and every logout looked like "played since the snapshot". Take it earlier,
+-- while the client still answers: when Logout/Quit is called (menu, /logout,
+-- /camp, /quit, instant inn logout) and when the camp/quit timer starts.
+-- Backup: a throttled refresh on zone change, level-up and quest turn-in.
+-- Alt-F4 and disconnects are still only covered by the last refresh.
+------------------------------------------------------------------------
+WL.AUTO_SNAP_MIN = 900 -- seconds between background refreshes
+
+function WL:AutoSnapshot(src)
+	if not self.char then return end
+	if src == "refresh" then
+		if InCombatLockdown() then return end
+		local last = self.char.snapshot and self.char.snapshot.t or 0
+		if time() - last < WL.AUTO_SNAP_MIN then return end
+	end
+	pcall(self.Snapshot, self, src)
+end
+
+if hooksecurefunc then
+	for _, fn in ipairs({ "Logout", "Quit", "ForceQuit" }) do
+		if type(_G[fn]) == "function" then
+			local src = fn:lower()
+			pcall(hooksecurefunc, fn, function() WL:AutoSnapshot(src) end)
+		end
+	end
+end
 
 ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
 	if event == "UNIT_SPELLCAST_SENT" then
@@ -1648,6 +2198,7 @@ ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
 		WL:SyncGoalState()
 		WL:ApplyLogging()
 		RequestGuildRoster()
+		C_Timer.After(5, function() pcall(WL.ResolveLookups, WL) end)
 		if WL.InitUI then WL:InitUI() end
 		if not WL.goal then
 			Print("No goal yet for " .. WL.key .. ". Type |cffffd100/wl copy|r to ask your AI for one.")
@@ -1656,8 +2207,14 @@ ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
 		return
 	end
 	if not WL.char then return end
+	if event == "ZONE_CHANGED_NEW_AREA" or event == "PLAYER_LEVEL_UP" or event == "QUEST_TURNED_IN" then
+		C_Timer.After(2, function() WL:AutoSnapshot("refresh") end) -- local patch (auto-snapshot), throttled
+	end
 	if event == "PLAYER_LOGOUT" then
-		pcall(WL.Snapshot, WL)
+		pcall(WL.Snapshot, WL, "logout")
+		return
+	elseif event == "PLAYER_CAMPING" or event == "PLAYER_QUITING" then
+		WL:AutoSnapshot(event == "PLAYER_CAMPING" and "camp" or "quit")
 		return
 	elseif event == "TAXIMAP_OPENED" then
 		C_Timer.After(0.2, function() WL:SaveFlightPaths() end)
@@ -1690,11 +2247,12 @@ ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
 		end
 		return
 	elseif event == "PLAYER_REGEN_DISABLED" then
-		if WowLinkDB.autoMode ~= false then WL:SetSlot("quest", "combat") end
+		if WowLinkDB.autoMode ~= false and WL:QuestSheet() then WL:SetSlot(WL:QuestSheet(), "combat") end
 		return
 	elseif event == "PLAYER_UPDATE_RESTING" then
 		if WowLinkDB.autoMode ~= false and IsResting and IsResting() and WL:ActiveSlot() ~= "craft" then
-			WL:SetSlot("craft", "resting")
+			local hubs = WL:HubCheck() or WL:HubSheetsHere() -- a hub sheet here wins over craft (hub sheets)
+			if #hubs == 0 then WL:SetSlot("craft", "resting") end
 		end
 		return
 	elseif event == "MERCHANT_SHOW" or event == "MERCHANT_UPDATE" or event == "MERCHANT_CLOSED" then
@@ -1738,9 +2296,13 @@ ev:SetScript("OnEvent", function(_, event, a1, a2, a3, a4)
 		if id then WL:Log(("Accepted: %s (#%s)"):format(QuestTitle(id), tostring(id))) end
 	elseif event == "PLAYER_DEAD" then
 		WL:Log("Died in " .. (GetSubZoneText() ~= "" and (GetSubZoneText() .. ", ") or "") .. GetZoneText())
-	elseif event == "ZONE_CHANGED_NEW_AREA" then
-		local z = GetZoneText()
-		if z and z ~= "" and z ~= WL.lastZone then WL.lastZone = z; WL:Log("Entered " .. z) end
+	elseif event == "ZONE_CHANGED_NEW_AREA" or event == "ZONE_CHANGED" or event == "ZONE_CHANGED_INDOORS"
+		or event == "PLAYER_CONTROL_GAINED" then
+		if event == "ZONE_CHANGED_NEW_AREA" then
+			local z = GetZoneText()
+			if z and z ~= "" and z ~= WL.lastZone then WL.lastZone = z; WL:Log("Entered " .. z) end
+		end
+		pcall(WL.HubCheck, WL) -- LOCAL PATCH (hub sheets)
 	elseif event == "BAG_UPDATE_DELAYED" and WL.bankOpen then
 		WL:SaveBank() -- items moved between bags and bank bags
 	end
@@ -1794,14 +2356,16 @@ local HELP = {
 	"|cffffd100/wl paste|r - paste the AI's reply to load its goal",
 	"|cffffd100/wl sync [note]|r - for AI agents using tools/wl.py: save progress and load new guidance (reloads UI), with an optional note",
 	"|cffffd100/wl note <text>|r - leave a note for your AI (|cffffd100/wl note|r lists, |cffffd100/wl note clear|r wipes)",
-	"|cffffd100/wl mode [name]|r - switch between your goals (e.g. quest / craft); also the [mode] link on the tracker",
-	"|cffffd100/wl automode|r - toggle auto switching: combat shows the quest goal; resting (inn or city) or a crafting profession window the craft goal",
+	"|cffffd100/wl mode [name]|r - switch between your goals/sheets (e.g. quest / craft / route / xroads-2); also the [mode] link on the tracker",
+	"|cffffd100/wl sheets|r - list your sheets with progress (also right-click the [mode] link)",
+	"|cffffd100/wl automode|r - toggle auto switching: arriving at a hub opens its sheet; combat shows the quest sheet; resting (inn or city, no hub sheet there) or a crafting profession window the craft goal",
 	"|cffffd100/wl way|r - set the waypoint for the current step",
 	"|cffffd100/wl autoway|r - toggle setting waypoints automatically",
 	"|cffffd100/wl tomtom|r - use TomTom's arrow when installed (on by default) or the game's map pin",
 	"|cffffd100/wl chatlog|r, |cffffd100/wl combatlog|r - toggle the game's own chat / combat logging to disk",
 	"|cffffd100/wl show|r, |cffffd100hide|r, |cffffd100lock|r, |cffffd100unlock|r, |cffffd100reset|r - tracker panel",
 	"Click a step to tick or untick it; right-click it for its waypoint.",
+	"Steps with a target: middle-click targets it (set up out of combat).",
 }
 
 SLASH_WOWLINK1, SLASH_WOWLINK2 = "/wl", "/wowlink"
@@ -1825,8 +2389,10 @@ SlashCmdList.WOWLINK = function(msg)
 		else
 			WL:AddNote(rest)
 		end
-	elseif cmd == "mode" then
+	elseif cmd == "mode" or cmd == "sheet" then
 		if rest == "" then WL:CycleSlot() else WL:SetSlot(rest:lower()) end
+	elseif cmd == "sheets" then
+		WL:ListSheets()
 	elseif cmd == "automode" then
 		WowLinkDB.autoMode = (WowLinkDB.autoMode == false)
 		WL:UpdateAutoWatch()

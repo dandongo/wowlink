@@ -24,7 +24,8 @@ put it in a single ```json block like this (I paste your whole reply back into t
   "steps": [
     {"text": "What to do", "detail": "Optional tooltip: how and where.",
      "check": {"quest": 12345},
-     "waypoint": {"map": 1436, "x": 56.3, "y": 47.5, "label": "NPC name"}},
+     "waypoint": {"map": 1436, "x": 56.3, "y": 47.5, "label": "NPC name"},
+     "target": "NPC name"},
     {"text": "Reach level 20", "check": {"level": 20}}
   ],
   "tips": ["Optional short tips."],
@@ -37,6 +38,7 @@ Rules for the JSON:
   questInLog (picked up or turned in), item + count, money (copper), skill + rank, zone (uiMapID or
   zone name), flight (part of a flight path's name, e.g. "Stonard"; my report lists the ones I know).
   Leave "check" out and I'll tick the step myself.
+- "target" (optional): exact name of the NPC or mob the step is about; clicking the step targets it.
 - "waypoint": uiMapID with 0-100 coordinates. Leave it out unless you're sure. Steps with a
   "flight" check get the flight master's position automatically.
 - Only use quest and item IDs shown in my report or ones you are certain of. A wrong ID makes a

@@ -205,6 +205,11 @@ local function CleanGoal(g)
 		if type(s) == "table" and type(s.text) == "string" and s.text ~= "" then
 			local st = { text = Fix(s.text) }
 			if type(s.detail) == "string" then st.detail = Fix(s.detail) end
+			-- LOCAL PATCH (target buttons): unit name for click-to-target
+			if type(s.target) == "string" then
+				local t = Fix(s.target):gsub("%c", " "):match("^%s*(.-)%s*$")
+				if t ~= "" then st.target = t:sub(1, 60) end
+			end
 			if type(s.check) == "table" then
 				local c, any = {}, false
 				for _, k in ipairs(NUM_CHECKS) do
@@ -295,7 +300,8 @@ put it in a single ```json block like this (I paste your whole reply back into t
   "steps": [
     {"text": "What to do", "detail": "Optional tooltip: how and where.",
      "check": {"quest": 12345},
-     "waypoint": {"map": 1436, "x": 56.3, "y": 47.5, "label": "NPC name"}},
+     "waypoint": {"map": 1436, "x": 56.3, "y": 47.5, "label": "NPC name"},
+     "target": "NPC name"},
     {"text": "Reach level 20", "check": {"level": 20}}
   ],
   "tips": ["Optional short tips."],
@@ -308,6 +314,7 @@ Rules for the JSON:
   questInLog (picked up or turned in), item + count, money (copper), skill + rank, zone (uiMapID or
   zone name), flight (part of a flight path's name, e.g. "Stonard"; my report lists the ones I know).
   Leave "check" out and I'll tick the step myself.
+- "target" (optional): exact name of the NPC or mob the step is about; clicking the step targets it.
 - "waypoint": uiMapID with 0-100 coordinates. Leave it out unless you're sure. Steps with a
   "flight" check get the flight master's position automatically.
 - Only use quest and item IDs shown in my report or ones you are certain of. A wrong ID makes a
@@ -336,8 +343,12 @@ function WL:ExportText(full)
 	w(("Character: %s, level %s %s %s. Game version %s (interface %s)%s."):format(self.key, tostring(s.level),
 		s.race or "", s.class or "", tostring(ver), tostring(toc),
 		(tonumber(toc) or 0) < 20000 and " (Classic-era rules: level cap 60, talent points)" or ""))
-	w(("XP %d/%d, rested %d. Money %s. Hearthstone: %s."):format(s.xp or 0, s.xpMax or 0, s.rested or 0,
-		Coins(s.money), tostring(s.hearth)))
+	local cdText = ""
+	if s.hearthCD == -1 then cdText = " (not in bags)"
+	elseif s.hearthCD == 0 then cdText = " (ready)"
+	elseif s.hearthCD then cdText = (" (cooldown %dm left)"):format(math.ceil(s.hearthCD / 60)) end
+	w(("XP %d/%d, rested %d. Money %s. Hearthstone: %s%s."):format(s.xp or 0, s.xpMax or 0, s.rested or 0,
+		Coins(s.money), tostring(s.hearth), cdText))
 	w(("Location: %s%s%s%s."):format(s.zone or "?", (s.subzone and s.subzone ~= "") and (" > " .. s.subzone) or "",
 		s.mapID and (" [uiMapID " .. s.mapID .. "]") or "", s.x and (" at " .. s.x .. ", " .. s.y) or ""))
 	if s.talentPoints and s.talentPoints > 0 then w("Unspent talent points: " .. s.talentPoints) end

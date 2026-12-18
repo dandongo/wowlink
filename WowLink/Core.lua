@@ -1296,8 +1296,50 @@ end
 -- Probes defensively: C_LegacySystem (points, reward track) and achievement categories that look
 -- like Legacy challenges (name contains "Legacy", or id 684 seen in Blizzard_LegacyChallengeTracker
 -- saves), with every achievement's completion and criteria. Also lists any C_Legacy* API names.
+-- Legacy perk ranks (which perks this character spent points on). No documented API exists (C_LegacySystem
+-- only has points + reward track), so probe the trait system generically: every C_Traits config of every
+-- Enum.TraitSystem except the active class-talent config, with each node's name and purchased rank.
+-- wowhelper ingest looks for a node named like "Well Rested" and stores its rank per character.
+local function LegacyPerks()
+	local T = C_Traits
+	if not (T and T.GetConfigIDsBySystemID and T.GetConfigInfo and T.GetTreeNodes and T.GetNodeInfo and Enum and Enum.TraitSystem) then
+		return nil
+	end
+	local active = C_ClassTalents and C_ClassTalents.GetActiveConfigID and C_ClassTalents.GetActiveConfigID()
+	local out = { systems = {}, nodes = {} }
+	for sname, sid in pairs(Enum.TraitSystem) do
+		local okI, ids = pcall(T.GetConfigIDsBySystemID, sid)
+		if okI and type(ids) == "table" then
+			out.systems[tostring(sname)] = #ids
+			for _, cid in ipairs(ids) do
+				if cid ~= active and #out.nodes < 300 then
+					local okC, ci = pcall(T.GetConfigInfo, cid)
+					for _, tree in ipairs(okC and ci and ci.treeIDs or {}) do
+						for _, nodeID in ipairs(T.GetTreeNodes(tree) or {}) do
+							local okN, n = pcall(T.GetNodeInfo, cid, nodeID)
+							if okN and n and n.ID and n.ID ~= 0 and #out.nodes < 300 then
+								local name
+								local entry = (n.activeEntry and n.activeEntry.entryID) or (n.entryIDs and n.entryIDs[1])
+								if entry and T.GetEntryInfo and T.GetDefinitionInfo then
+									local okE, e = pcall(T.GetEntryInfo, cid, entry)
+									local d = okE and e and e.definitionID and T.GetDefinitionInfo(e.definitionID)
+									name = d and (d.overrideName or SpellName(d.spellID))
+								end
+								out.nodes[#out.nodes + 1] = { system = tostring(sname), config = cid, tree = tree,
+									name = name or ("node " .. nodeID), rank = n.ranksPurchased or n.currentRank or 0, max = n.maxRanks }
+							end
+						end
+					end
+				end
+			end
+		end
+	end
+	return out
+end
+
 function WL.Legacy()
 	local out = { api = {}, categories = {} }
+	out.perks = LegacyPerks()
 	out.globals = {}
 	for k, v in pairs(_G) do
 		if type(k) == "string" and (k:lower():find("legacy") or k:lower():find("challenge")) then
@@ -1909,24 +1951,38 @@ function WL:NavTargets()
 	for i = #h, 1, -1 do
 		if slots[h[i]] and h[i] ~= cur then back = h[i]; break end
 	end
-	if not back and idx and idx > 1 then back = names[idx - 1] end
+	local seq, inSeq = {}, { route = true }
+	if slots.route then seq[1] = "route" end
+	for _, n in ipairs(self:RouteChain(slots)) do
+		-- a multipart hub (hyjal-1, -2, ...): the route links only part 1, the parts follow through each sheet's `next`
+		while n and not inSeq[n] and slots[n] and n ~= "craft" do
+			inSeq[n] = true; seq[#seq + 1] = n
+			local g = slots[n]
+			n = type(g) == "table" and type(g.next) == "string" and g.next or nil
+		end
+	end
+	if slots.craft then seq[#seq + 1] = "craft" end
+	local pos
+	for i, n in ipairs(seq) do if n == cur then pos = i end end
+	-- no history: the previous sheet in play order; on the first sheet, wrap to the last
+	if not back then
+		if pos then back = pos > 1 and seq[pos - 1] or seq[#seq]
+		elseif idx and idx > 1 then back = names[idx - 1] end
+		if back == cur then back = nil end
+	end
 	local home = self:HomeSheet(slots)
 	if home == cur then home = nil end
 	-- Next walks the play order: route, its hub sheets in the order its steps link them, then craft.
 	-- Finished hubs are skipped (craft is never skipped). Off that list (quest etc.): the next name in play order.
 	local nx
-	local seq = { "route" }
-	for _, n in ipairs(self:RouteChain(slots)) do seq[#seq + 1] = n end
-	if slots.craft then seq[#seq + 1] = "craft" end
-	local pos
-	for i, n in ipairs(seq) do if n == cur then pos = i end end
 	if pos then
 		for j = pos + 1, #seq do
 			local n = seq[j]
 			if n == "craft" or not self:SheetDone(n, slots) then nx = n; break end
 		end
 	end
-	if not nx and idx and idx < #names then nx = names[idx + 1] end
+	if not nx and not pos and idx and idx < #names then nx = names[idx + 1] end
+	if not nx then nx = seq[1] ~= cur and seq[1] or nil end -- wrap: Next on the last sheet goes to the first
 	return back, home, nx, slots
 end
 

@@ -780,6 +780,22 @@ def main():
     lua2.execute("C_Traits.GetTraitDescription = function(e, r) return '|cffffffffIncreases|r block\\nchance by 1%.' end")
     g2.WowLink.Snapshot(g2.WowLink)
     assert g2.WowLinkDB.chars["Testchar-Realm"].snapshot.talents[3].list[1].desc == "Increases block chance by 1%.", "talent tooltip text"
+    # Legacy perk ranks: a non-active trait config (the Legacy tree) is dumped under legacy.perks
+    lua2.execute("""
+      Enum = { TraitSystem = { Talents = 1, Legacy = 9 } }
+      local base_nodes, base_info = C_Traits.GetTreeNodes, C_Traits.GetNodeInfo
+      C_Traits.GetConfigIDsBySystemID = function(sid) if sid == 1 then return { 7 } end return { 99 } end
+      C_Traits.GetTreeNodes = function(t) return base_nodes(t) end
+      C_Traits.GetNodeInfo = function(c, id)
+        if c == 99 then return { ID = id, ranksPurchased = id == 1 and 3 or 0, maxRanks = 5, activeEntry = { entryID = id * 10 } } end
+        return base_info(c, id) end
+      C_Traits.GetEntryInfo = function(c, e) return { definitionID = e + 1 } end
+      C_Traits.GetDefinitionInfo = function(d) return { overrideName = (d == 11) and "Well Rested" or "Other" } end
+    """)
+    g2.WowLink.Snapshot(g2.WowLink)
+    pk = g2.WowLinkDB.chars["Testchar-Realm"].snapshot.legacy.perks
+    wr = [n for n in pk.nodes.values() if n.name == "Well Rested"]
+    assert wr and wr[0].rank == 3 and wr[0].max == 5 and all(n.config == 99 for n in pk.nodes.values()), "legacy perk ranks"
     # a blank logout (no gear, 0 XP to level) must not replace a good snapshot
     good_t = g2.WowLinkDB.chars["Testchar-Realm"].snapshot.t
     lua2.execute("_xpmax, _invlink = UnitXPMax, GetInventoryItemLink; UnitXPMax = function() return 0 end; GetInventoryItemLink = function() return nil end; time = function() return 1999999999 end")
@@ -993,13 +1009,13 @@ def main():
     nb.home._scripts.OnClick(nb.home)            # disabled: does nothing
     assert wl3.slot == "route"
     wl3.SetSlot(wl3, "craft")
-    assert not nb.next.enabled and nb.home.enabled, "craft is last: no next"
+    assert nb.next.enabled and nb.home.enabled and wl3.NavTargets(wl3)[2] == "route", "craft is last: Next wraps to the first sheet"
     g3.SlashCmdList.WOWLINK("home")
     assert wl3.slot == "route"
     g3.SlashCmdList.WOWLINK("back")
     assert wl3.slot == "craft", wl3.slot
     g3.SlashCmdList.WOWLINK("next")
-    assert wl3.slot == "craft", "no wrap-around past the last sheet"
+    assert wl3.slot == "route", "Next on the last sheet wraps to the first"
     # bottom anchor: an old top/right position converts to BOTTOMLEFT, drags save BOTTOMLEFT
     ui = g3.WowLinkDB.ui
     ui.pos = lua3.table("TOPLEFT", "TOPLEFT", 10, -20)
@@ -1040,7 +1056,7 @@ def main():
         seen = [slot()]
         for _ in range(8):
             _b, _h, n_, _s = wl4.NavTargets(wl4)
-            if n_ is None: break
+            if n_ is None or n_ in seen: break  # Next wraps: stop at the first repeat
             wl4.SetSlot(wl4, n_); seen.append(slot())
         return seen
     seen = forward_from("route")
@@ -1060,6 +1076,53 @@ def main():
         wl4.NavBack(wl4); back.append(slot())
     assert back[:4] == ["tmill", "ucity", "route", "quest"], back
     print("toka nav: ok")
+    # Multipart hubs (owner 12-18): route links only part 1; Next/Back must walk every part, then on to the next hub.
+    multi = {
+        "route": {"title": "Route: A then B", "steps": [
+            {"text": "A", "sheet": "ha-1", "check": {"sheet": ["ha-1", "ha-2", "ha-3"]}},
+            {"text": "B", "sheet": "hb-1", "check": {"sheet": ["hb-1", "hb-2"]}}]},
+        "sheets": {
+            "ha-1": {"title": "A1", "next": "ha-2", "steps": [{"text": "x"}]},
+            "ha-2": {"title": "A2", "next": "ha-3", "steps": [{"text": "x"}]},
+            "ha-3": {"title": "A3", "next": "route", "steps": [{"text": "x"}]},
+            "hb-1": {"title": "B1", "next": "hb-2", "steps": [{"text": "x"}]},
+            "hb-2": {"title": "B2", "next": "route", "steps": [{"text": "x"}]},
+        }}
+    (proj / "multi.json").write_text(json.dumps(multi), encoding="utf-8")
+    run_wl(["sheets", "Testchar-Realm", str(proj / "multi.json")])
+    (sv_dir / "WowLink.lua").write_text(g3.SERIALIZE("WowLinkDB", g3.WowLinkDB), encoding="utf-8")
+    lua5 = lupa.LuaRuntime(unpack_returned_tuples=True)
+    lua5.execute(STUBS)
+    lua5.execute((sv_dir / "WowLink.lua").read_text(encoding="utf-8"))
+    for name in ("Inbox.lua", "Core.lua", "Tracker.lua", "Chat.lua"):
+        lua5.execute((proj / "WowLink" / name).read_text(encoding="utf-8"))
+    lua5.execute('SUB = "Nowhere"; GetSubZoneText = function() return SUB end; GetMinimapZoneText = GetSubZoneText; '
+                 'ON_TAXI = false; UnitOnTaxi = function() return ON_TAXI end; IsResting = function() return false end')
+    g5 = lua5.globals(); g5.FIRE("ADDON_LOADED", "WowLink"); g5.FIRE("PLAYER_LOGIN")
+    wl5 = g5.WowLink
+    def walk(step):
+        wl5.SetSlot(wl5, "route"); seen = ["route"]
+        for _ in range(12):
+            t = wl5.NavTargets(wl5)
+            n_ = t[2] if step == "next" else None
+            if n_ is None or n_ in seen: break  # Next wraps: stop at the first repeat
+            wl5.SetSlot(wl5, n_); seen.append(wl5.ActiveSlot(wl5)[0])
+        return seen
+    seen = walk("next")
+    assert seen[:6] == ["route", "ha-1", "ha-2", "ha-3", "hb-1", "hb-2"], seen
+    wl5.SetSlot(wl5, "hb-1"); wl5.SetSlot(wl5, "ha-3")   # Back from the next hub's part 1 would use history; check the in-hub step
+    assert wl5.NavTargets(wl5)[2] == "hb-1"
+    wl5.SetSlot(wl5, "ha-1")
+    assert wl5.NavTargets(wl5)[2] == "ha-2"
+    # Back (no history) walks the same order in reverse, and both ends wrap
+    wl5.navHistory = lua5.table()
+    order = ["route", "ha-1", "ha-2", "ha-3", "hb-1", "hb-2", "craft"]  # craft survives from the earlier bundle
+    for i, n in enumerate(order):
+        wl5.SetSlot(wl5, n); wl5.navHistory = lua5.table()
+        b_, _h, n_, _s = wl5.NavTargets(wl5)
+        assert b_ == order[i - 1], (n, b_)            # route's Back wraps to the last sheet (craft)
+        assert n_ == order[(i + 1) % len(order)], (n, n_)  # craft's Next wraps to the first (route)
+    print("multipart nav: ok")
     print("\nALL OK")
 
 

@@ -1884,6 +1884,20 @@ function WL:HomeSheet(slots)
 	for _, n in ipairs(self:SlotNames(slots)) do if n ~= "craft" then return n end end
 end
 
+-- The sheets the route links, in the order its steps link them (each once).
+function WL:RouteChain(slots)
+	local out, seen = {}, {}
+	local r = slots and slots.route
+	if not (r and type(r.steps) == "table") then return out end
+	for _, s in ipairs(r.steps) do
+		local n = s.sheet
+		if type(n) == "string" and slots[n] and n ~= "route" and not seen[n] then
+			seen[n] = true; out[#out + 1] = n
+		end
+	end
+	return out
+end
+
 function WL:NavTargets()
 	local slots = self:Slots()
 	local names = self:SlotNames(slots)
@@ -1898,22 +1912,18 @@ function WL:NavTargets()
 	if not back and idx and idx > 1 then back = names[idx - 1] end
 	local home = self:HomeSheet(slots)
 	if home == cur then home = nil end
+	-- Next walks the play order: route, its hub sheets in the order its steps link them, then craft.
+	-- Finished hubs are skipped (craft is never skipped). Off that list (quest etc.): the next name in play order.
 	local nx
-	local g = slots[cur]
-	if g then
-		if cur == "route" then
-			local st = self.char and self.char.goalStates and self.char.goalStates.route
-			for i, s in ipairs(g.steps) do
-				local done = st and st.id == g.id and st.done[i]
-				if not done and type(s.sheet) == "string" and slots[s.sheet] and s.sheet ~= cur then nx = s.sheet; break end
-			end
-			if not nx and idx then
-				for i = idx + 1, #names do
-					if names[i] ~= "craft" and not self:SheetDone(names[i], slots) then nx = names[i]; break end
-				end
-			end
-		elseif type(g.next) == "string" and slots[g.next] and g.next ~= cur then
-			nx = g.next
+	local seq = { "route" }
+	for _, n in ipairs(self:RouteChain(slots)) do seq[#seq + 1] = n end
+	if slots.craft then seq[#seq + 1] = "craft" end
+	local pos
+	for i, n in ipairs(seq) do if n == cur then pos = i end end
+	if pos then
+		for j = pos + 1, #seq do
+			local n = seq[j]
+			if n == "craft" or not self:SheetDone(n, slots) then nx = n; break end
 		end
 	end
 	if not nx and idx and idx < #names then nx = names[idx + 1] end

@@ -975,7 +975,7 @@ def main():
     nb = wl3.navButtons
     wl3.SetSlot(wl3, "route")
     back, home, nx, _ = wl3.NavTargets(wl3)
-    assert back == "xroads-1" and home is None and nx == "org", (back, home, nx)
+    assert back == "xroads-1" and home is None and nx == "craft", (back, home, nx)  # all hubs done: Next goes on to craft
     assert nb.back.enabled and not nb.home.enabled and nb.next.enabled, "home greyed out on the route"
     assert nb.bar._shown, "nav bar shows with several sheets"
     assert "route" in nb.mode.fs.text and "1/5" in nb.mode.fs.text, nb.mode.fs.text
@@ -985,16 +985,13 @@ def main():
     assert "You're on your home sheet." in tip, tip
     tip.clear()
     nb.next._scripts.OnEnter(nb.next)
-    assert any("org" in t and "Org" in t and "done" in t for t in tip), tip
+    assert any("craft" in t for t in tip), tip
     nb.next._scripts.OnClick(nb.next)
-    assert wl3.slot == "org", wl3.slot
-    assert wl3.NavTargets(wl3)[2] == "route", "a hub sheet's next is its `next`"
+    assert wl3.slot == "craft", wl3.slot
     nb.back._scripts.OnClick(nb.back)
     assert wl3.slot == "route", "back returns to the sheet he came from"
     nb.home._scripts.OnClick(nb.home)            # disabled: does nothing
     assert wl3.slot == "route"
-    wl3.ToggleStep(wl3, 2)                       # untick the Crossroads route step: Next follows its sheet link
-    assert wl3.NavTargets(wl3)[2] == "xroads-1"
     wl3.SetSlot(wl3, "craft")
     assert not nb.next.enabled and nb.home.enabled, "craft is last: no next"
     g3.SlashCmdList.WOWLINK("home")
@@ -1009,6 +1006,60 @@ def main():
     wl3.SavePos(wl3)
     assert ui.pos[1] == "BOTTOMLEFT" and ui.pos[3] == 100 and ui.pos[4] == 300, list(ui.pos.values())
     print("nav bar: ok")
+    # Toka-style sheets (owner 12-18): route + two hub sheets, a quest goal and craft. Back/Next must reach every sheet.
+    toka = {
+        "route": {"title": "Route: Undercity, Tarren Mill", "steps": [
+            {"text": "Undercity sheet", "sheet": "ucity", "check": {"sheet": "ucity"}},
+            {"text": "Tarren Mill sheet", "sheet": "tmill", "check": {"sheet": "tmill"}}]},
+        "sheets": {
+            "ucity": {"title": "Undercity", "hub": "Undercity", "at": ["Undercity"], "next": "route", "steps": [{"text": "Repair"}]},
+            "tmill": {"title": "Tarren Mill", "hub": "Tarren Mill", "at": ["Tarren Mill"], "next": "route", "steps": [{"text": "Train"}]},
+            "quest": {"title": "Quest", "steps": [{"text": "Kill boars"}]},
+        }}
+    (proj / "toka.json").write_text(json.dumps(toka), encoding="utf-8")
+    run_wl(["sheets", "Testchar-Realm", str(proj / "toka.json")])
+    (proj / "pegq.json").write_text(json.dumps({"title": "Q", "steps": [{"text": "Kill boars"}]}), encoding="utf-8")
+    run_wl(["goal", "Testchar-Realm", str(proj / "pegq.json")])
+    (sv_dir / "WowLink.lua").write_text(g3.SERIALIZE("WowLinkDB", g3.WowLinkDB), encoding="utf-8")
+    lua4 = lupa.LuaRuntime(unpack_returned_tuples=True)
+    lua4.execute(STUBS)
+    lua4.execute((sv_dir / "WowLink.lua").read_text(encoding="utf-8"))
+    for name in ("Inbox.lua", "Core.lua", "Tracker.lua", "Chat.lua"):
+        lua4.execute((proj / "WowLink" / name).read_text(encoding="utf-8"))
+    lua4.execute('SUB = "Nowhere"; GetSubZoneText = function() return SUB end; GetMinimapZoneText = GetSubZoneText; '
+                 'ON_TAXI = false; UnitOnTaxi = function() return ON_TAXI end; IsResting = function() return false end')
+    g4 = lua4.globals()
+    g4.FIRE("ADDON_LOADED", "WowLink"); g4.FIRE("PLAYER_LOGIN")
+    wl4 = g4.WowLink
+    names4 = list(wl4.SlotNames(wl4).values())
+    print("toka slots:", names4, "order:", [ (k, v) for k, v in wl4.MyEntry(wl4, g4.WowLink_Inbox).items() if k == "order"] if False else "")
+    def slot():
+        return wl4.ActiveSlot(wl4)[0]
+    def forward_from(start):
+        wl4.SetSlot(wl4, start)
+        seen = [slot()]
+        for _ in range(8):
+            _b, _h, n_, _s = wl4.NavTargets(wl4)
+            if n_ is None: break
+            wl4.SetSlot(wl4, n_); seen.append(slot())
+        return seen
+    seen = forward_from("route")
+    assert seen == ["route", "ucity", "tmill", "craft"], seen
+    seen = forward_from("quest")
+    assert seen[-3:] == ["ucity", "tmill", "craft"] or seen == ["quest", "route", "ucity", "tmill", "craft"], seen
+    wl4.SetSlot(wl4, "ucity")
+    lua4.execute('WowLinkDB.chars["Testchar-Realm"].goalStates.ucity.completed = 1')  # Undercity finished
+    wl4.SetSlot(wl4, "route")
+    seen = forward_from("route")
+    assert seen == ["route", "tmill", "craft"], seen   # Undercity finished: Next skips it
+    wl4.SetSlot(wl4, "quest"); wl4.SetSlot(wl4, "route"); wl4.SetSlot(wl4, "ucity"); wl4.SetSlot(wl4, "tmill")
+    back = [slot()]
+    for _ in range(3):
+        b_, _h, _n, _s = wl4.NavTargets(wl4)
+        if b_ is None: break
+        wl4.NavBack(wl4); back.append(slot())
+    assert back[:4] == ["tmill", "ucity", "route", "quest"], back
+    print("toka nav: ok")
     print("\nALL OK")
 
 

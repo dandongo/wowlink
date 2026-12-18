@@ -1300,35 +1300,78 @@ end
 -- only has points + reward track), so probe the trait system generically: every C_Traits config of every
 -- Enum.TraitSystem except the active class-talent config, with each node's name and purchased rank.
 -- wowhelper ingest looks for a node named like "Well Rested" and stores its rank per character.
+local function ApiNames(t)
+	local names = {}
+	if type(t) == "table" then
+		for k, v in pairs(t) do
+			if type(v) == "function" then names[#names + 1] = tostring(k) end
+		end
+		table.sort(names)
+	end
+	return table.concat(names, ",")
+end
+
 local function LegacyPerks()
 	local T = C_Traits
-	if not (T and T.GetConfigIDsBySystemID and T.GetConfigInfo and T.GetTreeNodes and T.GetNodeInfo and Enum and Enum.TraitSystem) then
-		return nil
+	-- diagnostics (always present): which trait / legacy functions this client has, so a failed probe says why
+	local out = { traitsApi = ApiNames(T), legacyApi = ApiNames(C_LegacySystem), enum = {}, missing = {},
+		systems = {}, nodes = {} }
+	if type(Enum) == "table" and type(Enum.TraitSystem) == "table" then
+		for k, v in pairs(Enum.TraitSystem) do out.enum[tostring(k)] = v end
+	end
+	for _, fn in ipairs({ "GetConfigInfo", "GetTreeNodes", "GetNodeInfo" }) do
+		if not (T and T[fn]) then out.missing[#out.missing + 1] = "C_Traits." .. fn end
+	end
+	if #out.missing > 0 then return out end
+	-- Find configs without Enum.TraitSystem (this client lacks it): by system id 1..80 (GetConfigIDBySystemID, the
+	-- singular call), by Enum.TraitConfigType 0..5 (GetConfigsByType), or the plural call when it exists.
+	local cfgs, seen = {}, {}
+	local function add(cid, label)
+		if type(cid) == "number" and cid ~= 0 and not seen[cid] then
+			seen[cid] = true
+			cfgs[#cfgs + 1] = { cid = cid, label = label }
+		end
+	end
+	if T.GetConfigIDsBySystemID and out.enum and next(out.enum) then
+		for sname, sid in pairs(out.enum) do
+			local ok, ids = pcall(T.GetConfigIDsBySystemID, sid)
+			if ok and type(ids) == "table" then for _, cid in ipairs(ids) do add(cid, sname) end end
+		end
+	end
+	if T.GetConfigIDBySystemID then
+		for sid = 1, 80 do
+			local ok, cid = pcall(T.GetConfigIDBySystemID, sid)
+			if ok then add(cid, "system" .. sid) end
+		end
+	end
+	if T.GetConfigsByType then
+		for ty = 0, 5 do
+			local ok, ids = pcall(T.GetConfigsByType, ty)
+			if ok and type(ids) == "table" then
+				for _, v in ipairs(ids) do add(type(v) == "table" and v.ID or v, "type" .. ty) end
+			end
+		end
 	end
 	local active = C_ClassTalents and C_ClassTalents.GetActiveConfigID and C_ClassTalents.GetActiveConfigID()
-	local out = { systems = {}, nodes = {} }
-	for sname, sid in pairs(Enum.TraitSystem) do
-		local okI, ids = pcall(T.GetConfigIDsBySystemID, sid)
-		if okI and type(ids) == "table" then
-			out.systems[tostring(sname)] = #ids
-			for _, cid in ipairs(ids) do
-				if cid ~= active and #out.nodes < 300 then
-					local okC, ci = pcall(T.GetConfigInfo, cid)
-					for _, tree in ipairs(okC and ci and ci.treeIDs or {}) do
-						for _, nodeID in ipairs(T.GetTreeNodes(tree) or {}) do
-							local okN, n = pcall(T.GetNodeInfo, cid, nodeID)
-							if okN and n and n.ID and n.ID ~= 0 and #out.nodes < 300 then
-								local name
-								local entry = (n.activeEntry and n.activeEntry.entryID) or (n.entryIDs and n.entryIDs[1])
-								if entry and T.GetEntryInfo and T.GetDefinitionInfo then
-									local okE, e = pcall(T.GetEntryInfo, cid, entry)
-									local d = okE and e and e.definitionID and T.GetDefinitionInfo(e.definitionID)
-									name = d and (d.overrideName or SpellName(d.spellID))
-								end
-								out.nodes[#out.nodes + 1] = { system = tostring(sname), config = cid, tree = tree,
-									name = name or ("node " .. nodeID), rank = n.ranksPurchased or n.currentRank or 0, max = n.maxRanks }
-							end
+	for _, c in ipairs(cfgs) do
+		out.systems[c.label .. ":" .. c.cid] = (c.cid == active) and "active class config (skipped)" or "walked"
+		local cid = c.cid
+		if cid ~= active and #out.nodes < 300 then
+			local okC, ci = pcall(T.GetConfigInfo, cid)
+			local trees = okC and ci and ci.treeIDs or {}
+			for _, tree in ipairs(trees) do
+				for _, nodeID in ipairs(T.GetTreeNodes(tree) or {}) do
+					local okN, n = pcall(T.GetNodeInfo, cid, nodeID)
+					if okN and n and n.ID and n.ID ~= 0 and #out.nodes < 300 then
+						local name
+						local entry = (n.activeEntry and n.activeEntry.entryID) or (n.entryIDs and n.entryIDs[1])
+						if entry and T.GetEntryInfo and T.GetDefinitionInfo then
+							local okE, e = pcall(T.GetEntryInfo, cid, entry)
+							local d = okE and e and e.definitionID and T.GetDefinitionInfo(e.definitionID)
+							name = d and (d.overrideName or SpellName(d.spellID))
 						end
+						out.nodes[#out.nodes + 1] = { system = c.label, config = cid, tree = tree,
+							name = name or ("node " .. nodeID), rank = n.ranksPurchased or n.currentRank or 0, max = n.maxRanks }
 					end
 				end
 			end

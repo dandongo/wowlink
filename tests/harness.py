@@ -780,6 +780,10 @@ def main():
     lua2.execute("C_Traits.GetTraitDescription = function(e, r) return '|cffffffffIncreases|r block\\nchance by 1%.' end")
     g2.WowLink.Snapshot(g2.WowLink)
     assert g2.WowLinkDB.chars["Testchar-Realm"].snapshot.talents[3].list[1].desc == "Increases block chance by 1%.", "talent tooltip text"
+    # Legacy perk probe on a client without the trait API: legacy.perks still records WHY (missing functions, API names)
+    g2.WowLink.Snapshot(g2.WowLink)
+    dg = g2.WowLinkDB.chars["Testchar-Realm"].snapshot.legacy.perks
+    assert dg and isinstance(dg.traitsApi, str) and isinstance(dg.legacyApi, str), "perk probe diagnostics"
     # Legacy perk ranks: a non-active trait config (the Legacy tree) is dumped under legacy.perks
     lua2.execute("""
       Enum = { TraitSystem = { Talents = 1, Legacy = 9 } }
@@ -796,6 +800,16 @@ def main():
     pk = g2.WowLinkDB.chars["Testchar-Realm"].snapshot.legacy.perks
     wr = [n for n in pk.nodes.values() if n.name == "Well Rested"]
     assert wr and wr[0].rank == 3 and wr[0].max == 5 and all(n.config == 99 for n in pk.nodes.values()), "legacy perk ranks"
+    # same, on a client without Enum.TraitSystem / GetConfigIDsBySystemID (Forever): configs found by system id
+    lua2.execute("""
+      Enum.TraitSystem = nil
+      C_Traits.GetConfigIDsBySystemID = nil
+      C_Traits.GetConfigIDBySystemID = function(sid) if sid == 9 then return 99 end return nil end
+    """)
+    g2.WowLink.Snapshot(g2.WowLink)
+    pk = g2.WowLinkDB.chars["Testchar-Realm"].snapshot.legacy.perks
+    wr = [n for n in pk.nodes.values() if n.name == "Well Rested"]
+    assert wr and wr[0].rank == 3 and wr[0].system == "system9", "legacy perk ranks without Enum.TraitSystem"
     # a blank logout (no gear, 0 XP to level) must not replace a good snapshot
     good_t = g2.WowLinkDB.chars["Testchar-Realm"].snapshot.t
     lua2.execute("_xpmax, _invlink = UnitXPMax, GetInventoryItemLink; UnitXPMax = function() return 0 end; GetInventoryItemLink = function() return nil end; time = function() return 1999999999 end")

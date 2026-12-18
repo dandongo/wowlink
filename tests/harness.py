@@ -40,6 +40,7 @@ local function frame(name)
   f.GetAttribute = function(self, k) return self._attrs[k] end
   f.GetLeft = function() return 100 end
   f.GetTop = function() return 500 end
+  f.GetBottom = function() return 300 end
   f.GetWidth = function() return 222 end
   f.GetHeight = function() return 15 end
   f.GetEffectiveScale = function() return 1 end
@@ -970,6 +971,44 @@ def main():
     out = run_wl(["sheets", "Testchar-Realm", str(proj / "sheets.json")])
     assert out.count("unchanged, progress kept") == 4, out
     print("hub sheets: ok")
+    # local patch (nav bar, owner 12-17): Back / Home / Next buttons on the tracker
+    nb = wl3.navButtons
+    wl3.SetSlot(wl3, "route")
+    back, home, nx, _ = wl3.NavTargets(wl3)
+    assert back == "xroads-1" and home is None and nx == "org", (back, home, nx)
+    assert nb.back.enabled and not nb.home.enabled and nb.next.enabled, "home greyed out on the route"
+    assert nb.bar._shown, "nav bar shows with several sheets"
+    assert "route" in nb.mode.fs.text and "1/5" in nb.mode.fs.text, nb.mode.fs.text
+    tip = []
+    g3.GameTooltip.AddLine = lambda self, t, *a: tip.append(t)
+    nb.home._scripts.OnEnter(nb.home)
+    assert "You're on your home sheet." in tip, tip
+    tip.clear()
+    nb.next._scripts.OnEnter(nb.next)
+    assert any("org" in t and "Org" in t and "done" in t for t in tip), tip
+    nb.next._scripts.OnClick(nb.next)
+    assert wl3.slot == "org", wl3.slot
+    assert wl3.NavTargets(wl3)[2] == "route", "a hub sheet's next is its `next`"
+    nb.back._scripts.OnClick(nb.back)
+    assert wl3.slot == "route", "back returns to the sheet he came from"
+    nb.home._scripts.OnClick(nb.home)            # disabled: does nothing
+    assert wl3.slot == "route"
+    wl3.ToggleStep(wl3, 2)                       # untick the Crossroads route step: Next follows its sheet link
+    assert wl3.NavTargets(wl3)[2] == "xroads-1"
+    wl3.SetSlot(wl3, "craft")
+    assert not nb.next.enabled and nb.home.enabled, "craft is last: no next"
+    g3.SlashCmdList.WOWLINK("home")
+    assert wl3.slot == "route"
+    g3.SlashCmdList.WOWLINK("back")
+    assert wl3.slot == "craft", wl3.slot
+    g3.SlashCmdList.WOWLINK("next")
+    assert wl3.slot == "craft", "no wrap-around past the last sheet"
+    # bottom anchor: an old top/right position converts to BOTTOMLEFT, drags save BOTTOMLEFT
+    ui = g3.WowLinkDB.ui
+    ui.pos = lua3.table("TOPLEFT", "TOPLEFT", 10, -20)
+    wl3.SavePos(wl3)
+    assert ui.pos[1] == "BOTTOMLEFT" and ui.pos[3] == 100 and ui.pos[4] == 300, list(ui.pos.values())
+    print("nav bar: ok")
     print("\nALL OK")
 
 

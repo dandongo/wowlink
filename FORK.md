@@ -4,7 +4,7 @@ This folder is a git repo. Branches:
 
 - `upstream`: unmodified WowLink releases by Toastee0 (CurseForge project 1833314), one commit per release.
 - `main`: upstream plus our local patches (hearthCD, buffs/bagCD, questRewards/itemCache, target buttons,
-  legacy block, `goal --keep-id` revisions, hub sheets (route/hub sheets, `wl.py sheets`, auto-open on arrival), status hearth/buffs lines, lookups queue). This is what gets installed.
+  legacy block, `goal --keep-id` revisions, hub sheets (route/hub sheets, `wl.py sheets`, auto-open on arrival), tracker nav bar (Back/Home/Next, `/wl back|home|next`), status hearth/buffs lines, lookups queue). This is what gets installed.
 
 Personal data (goals/, verdicts/, snapshots/, lookups.json, wowlink.json) is gitignored.
 

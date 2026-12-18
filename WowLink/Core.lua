@@ -1858,11 +1858,91 @@ function WL:SetSlot(name, why)
 	self.char.slot = name
 	if name ~= "craft" then self.char.lastSheet = name end
 	if cur == name then return end
+	-- LOCAL PATCH (nav bar, owner 12-17): remember where he was so [Back] can return there
+	if not self.navBack and cur and slots[cur] then
+		local h = self.navHistory or {}
+		self.navHistory = h
+		if h[#h] ~= cur then h[#h + 1] = cur end
+		while #h > 20 do table.remove(h, 1) end
+	end
 	self.lastWaypoint = nil
 	self:ClearWaypoint()
 	self:SyncGoalState()
 	self:Refresh(true)
 	Print("Mode: |cffffd100" .. name .. "|r" .. (why and (" (" .. why .. ")") or ""))
+end
+
+-- LOCAL PATCH (nav bar, owner 12-17): Back / Home / Next targets for the tracker's nav bar.
+-- Home: the route sheet (else quest, else the first non-craft sheet).
+-- Back: the sheet he last had on show (history this session), else the previous sheet in play order.
+-- Next: on the route, the hub sheet its current step links (else the first open sheet after it);
+-- on any other sheet its `next`, else the next sheet in play order. No wrap-around.
+function WL:HomeSheet(slots)
+	slots = slots or self:Slots()
+	if slots.route then return "route" end
+	if slots.quest then return "quest" end
+	for _, n in ipairs(self:SlotNames(slots)) do if n ~= "craft" then return n end end
+end
+
+function WL:NavTargets()
+	local slots = self:Slots()
+	local names = self:SlotNames(slots)
+	local cur = self:ActiveSlot()
+	local idx
+	for i, n in ipairs(names) do if n == cur then idx = i end end
+	local back
+	local h = self.navHistory or {}
+	for i = #h, 1, -1 do
+		if slots[h[i]] and h[i] ~= cur then back = h[i]; break end
+	end
+	if not back and idx and idx > 1 then back = names[idx - 1] end
+	local home = self:HomeSheet(slots)
+	if home == cur then home = nil end
+	local nx
+	local g = slots[cur]
+	if g then
+		if cur == "route" then
+			local st = self.char and self.char.goalStates and self.char.goalStates.route
+			for i, s in ipairs(g.steps) do
+				local done = st and st.id == g.id and st.done[i]
+				if not done and type(s.sheet) == "string" and slots[s.sheet] and s.sheet ~= cur then nx = s.sheet; break end
+			end
+			if not nx and idx then
+				for i = idx + 1, #names do
+					if names[i] ~= "craft" and not self:SheetDone(names[i], slots) then nx = names[i]; break end
+				end
+			end
+		elseif type(g.next) == "string" and slots[g.next] and g.next ~= cur then
+			nx = g.next
+		end
+	end
+	if not nx and idx and idx < #names then nx = names[idx + 1] end
+	return back, home, nx, slots
+end
+
+function WL:NavBack()
+	local back = self:NavTargets()
+	if not back then Print("No sheet to go back to."); return end
+	local h = self.navHistory or {}
+	while #h > 0 do
+		local top = table.remove(h)
+		if top == back then break end
+	end
+	self.navBack = true
+	self:SetSlot(back)
+	self.navBack = nil
+end
+
+function WL:NavHome()
+	local _, home = self:NavTargets()
+	if not home then Print("Already on your home sheet."); return end
+	self:SetSlot(home)
+end
+
+function WL:NavNext()
+	local _, _, nx = self:NavTargets()
+	if not nx then Print("No next sheet."); return end
+	self:SetSlot(nx)
 end
 
 function WL:CycleSlot()
@@ -2358,6 +2438,7 @@ local HELP = {
 	"|cffffd100/wl note <text>|r - leave a note for your AI (|cffffd100/wl note|r lists, |cffffd100/wl note clear|r wipes)",
 	"|cffffd100/wl mode [name]|r - switch between your goals/sheets (e.g. quest / craft / route / xroads-2); also the [mode] link on the tracker",
 	"|cffffd100/wl sheets|r - list your sheets with progress (also right-click the [mode] link)",
+	"|cffffd100/wl back|r, |cffffd100home|r, |cffffd100next|r - the tracker's nav buttons: last sheet, route sheet, next sheet (good for macros)",
 	"|cffffd100/wl automode|r - toggle auto switching: arriving at a hub opens its sheet; combat shows the quest sheet; resting (inn or city, no hub sheet there) or a crafting profession window the craft goal",
 	"|cffffd100/wl way|r - set the waypoint for the current step",
 	"|cffffd100/wl autoway|r - toggle setting waypoints automatically",
@@ -2393,6 +2474,12 @@ SlashCmdList.WOWLINK = function(msg)
 		if rest == "" then WL:CycleSlot() else WL:SetSlot(rest:lower()) end
 	elseif cmd == "sheets" then
 		WL:ListSheets()
+	elseif cmd == "back" then
+		WL:NavBack()
+	elseif cmd == "home" then
+		WL:NavHome()
+	elseif cmd == "next" then
+		WL:NavNext()
 	elseif cmd == "automode" then
 		WowLinkDB.autoMode = (WowLinkDB.autoMode == false)
 		WL:UpdateAutoWatch()

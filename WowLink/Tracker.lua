@@ -38,9 +38,19 @@ line:SetHeight(1)
 line:SetPoint("BOTTOMLEFT", 4, 0)
 line:SetPoint("BOTTOMRIGHT", -4, 0)
 
+-- LOCAL PATCH (bottom anchor, owner 12-17): the tracker is pinned by its bottom-left corner, so it
+-- grows and shrinks upward and the nav bar / footer stay put under the mouse.
 function WL:SavePos()
-	local p, _, rp, x, y = f:GetPoint()
-	WowLinkDB.ui.pos = { p, rp, x, y }
+	local l, b = f:GetLeft(), f:GetBottom()
+	if type(l) == "number" and type(b) == "number" then
+		WowLinkDB.ui.pos = { "BOTTOMLEFT", "BOTTOMLEFT", l, b }
+		f:ClearAllPoints()
+		f:SetPoint("BOTTOMLEFT", UIParent, "BOTTOMLEFT", l, b)
+	else
+		local p, _, rp, x, y = f:GetPoint()
+		WowLinkDB.ui.pos = { p, rp, x, y }
+	end
+	if f.SetUserPlaced then pcall(f.SetUserPlaced, f, false) end -- we keep the position, not the layout cache
 end
 
 function WL:PlaceFrame()
@@ -48,8 +58,10 @@ function WL:PlaceFrame()
 	local pos = WowLinkDB.ui.pos
 	if pos then
 		f:SetPoint(pos[1], UIParent, pos[2], pos[3], pos[4])
+		-- a position saved before the bottom anchor: convert it once the frame is laid out
+		if pos[1] ~= "BOTTOMLEFT" and C_Timer then C_Timer.After(0.5, function() WL:SavePos() end) end
 	else
-		f:SetPoint("RIGHT", UIParent, "RIGHT", -60, 60)
+		f:SetPoint("BOTTOMRIGHT", UIParent, "RIGHT", -60, -80)
 	end
 end
 
@@ -96,8 +108,8 @@ local footText = footer:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 footText:SetPoint("LEFT", 0, 0)
 footText:SetJustifyH("LEFT")
 
-local function FootLink(label, tipTitle, tipText, onClick)
-	local b = CreateFrame("Button", nil, footer)
+local function FootLink(label, tipTitle, tipText, onClick, parent)
+	local b = CreateFrame("Button", nil, parent or footer)
 	local fs = b:CreateFontString(nil, "OVERLAY", "GameFontDisableSmall")
 	fs:SetPoint("CENTER")
 	fs:SetText("|cff4fc3f7[" .. label .. "]|r")
@@ -124,13 +136,133 @@ pasteLink:SetPoint("RIGHT", syncLink, "LEFT", -2, 0)
 local copyLink = FootLink("copy", "Copy for your AI",
 	"Copies a report of your progress to paste into ChatGPT, Claude or any AI chat.", function() WL:OpenExport() end)
 copyLink:SetPoint("RIGHT", pasteLink, "LEFT", -2, 0)
--- Mode switch, shown when there's more than one goal (e.g. quest / craft)
+-- LOCAL PATCH (nav bar, owner 12-17): two-line nav bar, shown when there's more than one goal or sheet.
+-- Line 1: the sheet name, hub and position (the old [mode] link: click cycles, right-click lists).
+-- Line 2: [< Back]   [hearthstone Home]   [Next >], spellbook page-turn arrows and the hearthstone.
+local NAV_H = 40
+local nav = CreateFrame("Frame", nil, f)
+nav:SetHeight(NAV_H)
+local navBg = nav:CreateTexture(nil, "BACKGROUND")
+navBg:SetAllPoints()
+navBg:SetColorTexture(1, 0.82, 0, 0.07)
+local navLine = nav:CreateTexture(nil, "ARTWORK")
+navLine:SetColorTexture(1, 0.82, 0, 0.25)
+navLine:SetHeight(1)
+navLine:SetPoint("TOPLEFT", 0, 0)
+navLine:SetPoint("TOPRIGHT", 0, 0)
+
+local function SheetLine(n, slots)
+	local g = slots[n]
+	if not g then return n end
+	local prog
+	if WL:SheetDone(n, slots) then prog = "|cff40ff40done|r"
+	else
+		local st = WL.char and WL.char.goalStates and WL.char.goalStates[n]
+		local nd = 0
+		if st and st.id == g.id then for i = 1, #g.steps do if st.done[i] then nd = nd + 1 end end end
+		prog = nd .. "/" .. #g.steps
+	end
+	return "|cffffd100" .. n .. "|r  " .. tostring(g.title or "") .. "  |cff808080(" .. prog .. ")|r"
+end
+
+local function NavPlaySound()
+	if PlaySound and SOUNDKIT and SOUNDKIT.IG_ABILITY_PAGE_TURN then pcall(PlaySound, SOUNDKIT.IG_ABILITY_PAGE_TURN) end
+end
+
+-- kind: "Prev", "Next" (page arrows) or "home" (hearthstone). The icon is its own texture so the
+-- button can also carry a text label; it swaps to the Down / Disabled art itself.
+local function NavButton(kind, text, label, slash, which, onClick)
+	local b = CreateFrame("Button", nil, nav)
+	b.kind = kind
+	local icon = b:CreateTexture(nil, "ARTWORK")
+	local hl = b:CreateTexture(nil, "HIGHLIGHT")
+	local fs = b:CreateFontString(nil, "OVERLAY", "GameFontNormalSmall")
+	fs:SetText(text)
+	if kind == "home" then
+		icon:SetSize(16, 16)
+		icon:SetTexture("Interface\\Icons\\INV_Misc_Rune_01")
+		icon:SetTexCoord(0.08, 0.92, 0.08, 0.92)
+		hl:SetTexture("Interface\\Buttons\\ButtonHilight-Square")
+		hl:SetBlendMode("ADD")
+		hl:SetAllPoints(icon)
+	else
+		icon:SetSize(24, 24)
+		b.art = "Interface\\Buttons\\UI-SpellbookIcon-" .. kind .. "Page-"
+		icon:SetTexture(b.art .. "Up")
+		hl:SetTexture("Interface\\Buttons\\UI-Common-MouseHilight")
+		hl:SetBlendMode("ADD")
+		hl:SetAllPoints(icon)
+	end
+	if kind == "Next" then
+		icon:SetPoint("RIGHT", b, "RIGHT", 0, 0)
+		fs:SetPoint("RIGHT", icon, "LEFT", 0, 0)
+	else
+		icon:SetPoint("LEFT", b, "LEFT", 0, 0)
+		fs:SetPoint("LEFT", icon, "RIGHT", kind == "home" and 3 or 0, 0)
+	end
+	b:SetSize((kind == "home" and 19 or 24) + fs:GetStringWidth() + 4, 22)
+	b.icon, b.fs, b.enabled = icon, fs, true
+	b:SetScript("OnMouseDown", function(self) if self.enabled and self.kind ~= "home" then self.icon:SetTexture(self.art .. "Down") end end)
+	b:SetScript("OnMouseUp", function(self) if self.enabled and self.kind ~= "home" then self.icon:SetTexture(self.art .. "Up") end end)
+	b:SetScript("OnClick", function(self)
+		if not self.enabled then return end
+		NavPlaySound()
+		onClick()
+	end)
+	-- disabled buttons still get OnEnter, so the tooltip can say why
+	b:SetScript("OnEnter", function(self)
+		local targets = { WL:NavTargets() }
+		local to, slots = targets[which], targets[4]
+		GameTooltip:SetOwner(self, "ANCHOR_LEFT")
+		GameTooltip:AddLine(label, 0.31, 0.76, 0.97)
+		if to then
+			GameTooltip:AddLine(SheetLine(to, slots), 1, 1, 1, true)
+		else
+			GameTooltip:AddLine(self.why or "Nowhere to go.", 0.6, 0.6, 0.6, true)
+		end
+		GameTooltip:AddLine(slash, 0.5, 0.5, 0.5)
+		GameTooltip:Show()
+	end)
+	b:SetScript("OnLeave", GameTooltip_Hide)
+	return b
+end
+
+local function SetNavEnabled(b, on)
+	b.enabled = on and true or false
+	if b.kind ~= "home" then
+		b.icon:SetTexture(b.art .. (on and "Up" or "Disabled"))
+	else
+		b.icon:SetDesaturated(not on)
+		b.icon:SetAlpha(on and 1 or 0.45)
+	end
+	if on then b.fs:SetTextColor(1, 0.82, 0) else b.fs:SetTextColor(0.5, 0.5, 0.5) end
+end
+
+local backBtn = NavButton("Prev", "Back", "Back", "/wl back", 1, function() WL:NavBack() end)
+backBtn.why = "Nothing to go back to yet."
+backBtn:SetPoint("BOTTOMLEFT", nav, "BOTTOMLEFT", -2, 0)
+local homeBtn = NavButton("home", "Home", "Home: route sheet", "/wl home", 2, function() WL:NavHome() end)
+homeBtn.why = "You're on your home sheet."
+homeBtn:SetPoint("BOTTOM", nav, "BOTTOM", 0, 1)
+local nextBtn = NavButton("Next", "Next", "Next", "/wl next", 3, function() WL:NavNext() end)
+nextBtn.why = "This is the last sheet."
+nextBtn:SetPoint("BOTTOMRIGHT", nav, "BOTTOMRIGHT", 2, 0)
+
+-- Line 1: sheet name (the old mode link)
 local modeLink = FootLink("quest", "Switch goal / sheet",
-	"Click: next goal or sheet. Right-click: list your sheets. Auto mode (/wl automode) switches for you: arriving at a hub opens its sheet; combat shows the quest sheet; resting (inn or city) or opening a crafting profession shows the craft goal.",
-	function(_, button) if button == "RightButton" then WL:ListSheets() else WL:CycleSlot() end end)
+	"Click: cycle goals and sheets. Right-click: list your sheets. Auto mode (/wl automode) switches for you: arriving at a hub opens its sheet; combat shows the quest sheet; resting (inn or city) or opening a crafting profession shows the craft goal.",
+	function(_, button) if button == "RightButton" then WL:ListSheets() else WL:CycleSlot() end end, nav)
 modeLink:RegisterForClicks("LeftButtonUp", "RightButtonUp")
-modeLink:SetPoint("LEFT", footer, "LEFT", 0, 0)
+modeLink:SetPoint("TOPLEFT", nav, "TOPLEFT", 2, -3)
+modeLink:SetPoint("TOPRIGHT", nav, "TOPRIGHT", -2, -3)
+modeLink:SetHeight(14)
 local modeText = modeLink.fs
+modeText:ClearAllPoints()
+modeText:SetPoint("LEFT", 0, 0)
+modeText:SetPoint("RIGHT", 0, 0)
+modeText:SetJustifyH("CENTER")
+modeText:SetWordWrap(false)
+WL.navButtons = { back = backBtn, home = homeBtn, next = nextBtn, mode = modeLink, bar = nav }
 
 -- Step rows
 local rows = {}
@@ -311,7 +443,7 @@ function WL:Render()
 	if ui.hidden or not self.char then f:Hide(); self:LayoutTargetButtons(); return end
 	f:Show()
 	for _, r in ipairs(rows) do r:Hide() end
-	summary:Hide(); tips:Hide(); footer:Hide()
+	summary:Hide(); tips:Hide(); footer:Hide(); nav:Hide()
 
 	local g = self.goal
 	local st = self.char.goalState
@@ -375,17 +507,20 @@ function WL:Render()
 		y = y - 2
 		local names = self:SlotNames()
 		footText:ClearAllPoints()
-		if #names > 1 then
-			modeText:SetText("|cffffd100[" .. tostring(self.slot) .. "]|r")
-			modeLink:SetWidth(modeText:GetStringWidth() + 4)
-			modeLink:Show()
-			footText:SetPoint("LEFT", modeLink, "RIGHT", 2, 0)
-			footText:SetText(g and ("#" .. tostring(g.id) .. ", " .. Ago(g.updated)
-				.. (type(g.next) == "string" and ("  |cff4fc3f7next: " .. g.next .. "|r") or "")) or "") -- LOCAL PATCH (hub sheets)
-		else
-			modeLink:Hide()
-			footText:SetPoint("LEFT", 0, 0)
-			footText:SetText(g and ("Goal #" .. tostring(g.id) .. ", " .. Ago(g.updated)) or "")
+		footText:SetPoint("LEFT", 0, 0)
+		footText:SetText(g and ("Goal #" .. tostring(g.id) .. ", " .. Ago(g.updated)) or "")
+		if #names > 1 then -- LOCAL PATCH (nav bar, owner 12-17)
+			local pos = 1
+			for i, n in ipairs(names) do if n == self.slot then pos = i end end
+			local hub = g and type(g.hub) == "string" and g.hub ~= "" and ("  |cffd0d0d0" .. g.hub .. "|r") or ""
+			modeText:SetText("|cffffd100" .. tostring(self.slot) .. "|r" .. hub .. "  |cff808080" .. pos .. "/" .. #names .. "|r")
+			local back, home, nx = self:NavTargets()
+			SetNavEnabled(backBtn, back ~= nil)
+			SetNavEnabled(homeBtn, home ~= nil)
+			SetNavEnabled(nextBtn, nx ~= nil)
+			nav:SetWidth(TEXT_W + 8)
+			y = y - 2
+			place(nav, NAV_H + 2, 2)
 		end
 		footer:SetWidth(TEXT_W)
 		place(footer, 16)

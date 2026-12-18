@@ -108,6 +108,12 @@ opens its first open sheet unless he already picked one there; combat goes back 
 non-craft sheet; resting shows craft only where no hub sheet is open. `status` prints a
 `Sheets:` progress line.
 
+Tracker nav bar (local patch, owner 12-17): with more than one sheet the tracker shows Back (the
+sheet he last had on show, else the previous in play order), Home (the hearthstone: `route`, else
+`quest`), the sheet name (click cycles, right-click lists) and Next (on `route`: the sheet its
+first open step links; elsewhere the sheet's `next`, else the next in play order; no wrap).
+Buttons grey out when there's nowhere to go. Same as `/wl back`, `/wl home`, `/wl next`.
+
 ## Rules for coaching
 
 - **Guidance only.** Advise, explain, plan. Never suggest automation, botting, multiboxing

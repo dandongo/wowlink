@@ -1455,7 +1455,7 @@ def cmd_sheets(args):
         print(f"  [{name}] #{goal['id']}: {goal['title']} ({len(goal['steps'])} steps){hub}{nx}"
               + ("  (unchanged, progress kept)" if kept else ""))
     render_inbox()
-    print(f"{len(sheets)} sheet(s) for {key}. Player: /wl sync, then /wl sheets lists them in game.")
+    print(f"{len(sheets)} sheet(s) for {key}. Player: type /wl sync in game to load them.")
 
 
 
